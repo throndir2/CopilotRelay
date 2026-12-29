@@ -1,0 +1,73 @@
+# Run a private Relay
+
+**Code:** `setup_relay.py` (first device and installer), `compose.yaml` (service), `server.py` (HTTPS, SQLite and dashboard), `connector.py` (client), `test_enrollment.py`, `verify.py`
+
+**Last verified:** 2026-12-29
+
+## Server
+
+Follow the [quick start](../README.md#get-started) on a private server. Use a local disk for `data`. The setup command creates these files:
+
+| Path | Contents |
+| --- | --- |
+| `.env` | Private IPv4 address, allowed network, and administrator computer name |
+| `keys/` | Server certificate and private key. Older installations can also contain device hashes. |
+| `data/relay.sqlite` | Machine and invitation hashes, session summaries, claims, messages, and receipts |
+| `Install-CopilotRelay.py` | Connector source with your server address and public certificate |
+
+Keep these files out of Git. Give the container read access to `keys` and write access to `data`.
+On Linux, run setup with the same file ownership as the container process. The default container runs as root with all capabilities removed.
+The container publishes HTTPS on port 18443 at the selected address only. Do not expose it through a public proxy.
+
+The first code expires after five minutes. If necessary, repeat setup with the same arguments and `--bootstrap` before the first registration.
+The command refuses to replace an enrolled administrator. Do not send the first code with the installer.
+
+## Dashboard and pairing
+
+Launch the dashboard from the [administrator connector](../README.md#pair-a-device).
+The server renders the dashboard. The connector verifies the server certificate and supplies credentials.
+Your browser connects to a temporary local address. Keep this address private. Close the terminal to stop the local listener.
+Never dismiss a certificate warning. Do not enter a machine credential into a browser on another computer.
+
+Only the administrator computer can download the configured installer and issue codes from the dashboard.
+The installer uses the first part of the computer name in uppercase. Each computer needs a different name.
+Use the exact name shown at the pairing prompt. A code proves possession, not hardware identity.
+Only the first redemption for that name succeeds. A replacement code invalidates the previous one.
+If the connection fails, run the same installer again. It checks for a completed registration before asking for another code.
+
+The installer stores a random credential in `~/.copilot/tools/copilot-relay/identity.json`.
+Keep this file private. Do not synchronize profiles between computers. The server stores a hash, not the credential.
+The installer adds `copilot-relay` to `~/.copilot/mcp-config.json` and appends guidance to `~/.copilot/copilot-instructions.md`.
+It refuses to overwrite a different registration. Start a new session after installation.
+
+## Delivery and privacy
+
+The connector implements MCP over standard input and output. It contacts the server over HTTPS.
+The [skill](../skills/copilot-relay/SKILL.md) describes all eight tools. Pairing is not an MCP tool.
+
+The server commits mail before confirming a send. A sender without a connection must retry with the same nonce.
+The recipient can be offline. A read reserves mail for 120 seconds. A crash before acknowledgement can cause another delivery.
+Use message IDs to avoid repeating work. The `sent` tool shows the last 50 receipts. The database retains older messages.
+
+The connector sends a heartbeat every minute after a session publishes presence. After 150 seconds without contact, the dashboard marks the session stale.
+Heartbeats indicate a running connector, not active work. They do not renew claims or poll mail.
+The dashboard displays summaries and artifact references to every enrolled computer. It does not show mail.
+All sessions that use the same machine credential share that machine's mail and authority. Use Relay only with trusted peers.
+SQLite stores message content as plain text on the server. Protect the disk and backups.
+
+## Maintenance
+
+Back up `data` and `keys` privately before upgrades. Use SQLite's backup API or stop the Relay service before copying the database.
+Run setup again without `--bootstrap` to refresh the installer. Recreate only the Relay container after changing mounted files.
+Run the updated installer on each computer. It reuses the local identity.
+
+The generated server certificate lasts 365 days. Plan renewal before expiry.
+Changing the certificate or address requires a coordinated update of client trust and endpoint settings. A normal reinstall retains the old profile.
+To revoke a computer, remove its `devices` row or legacy hash file on the server. Revocation does not delete mail.
+Do not reuse a name until you have considered its previous mail and session addresses.
+
+## Local checks
+
+Run `python -m unittest -v test_enrollment` for isolated checks. To exercise two existing test clients, run `python verify.py SSH_ALIAS REMOTE_NAME`.
+This optional check uses an existing SSH alias to start the second client on a Unix host. Normal pairing and messaging do not use SSH.
+The check leaves completed test sessions and acknowledged receipts. Do not use real project data for tests.

@@ -1,0 +1,12 @@
+.env*
+keys/
+data/
+*.pem
+*.key
+*.sqlite*
+identity.json
+pending.json
+Install-CopilotRelay*
+__pycache__/
+*.pyc
+.venv/
