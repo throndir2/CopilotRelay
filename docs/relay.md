@@ -10,10 +10,10 @@ Follow the [quick start](../README.md#get-started) on a private server. Use a lo
 
 | Path | Contents |
 | --- | --- |
-| `.env` | Private IPv4 address, allowed network, and administrator computer name |
+| `.env` | Private IPv4 address, allowed network, administrator computer name, and optional GitHub account |
 | `keys/` | Server certificate and private key. Older installations can also contain device hashes. |
 | `data/relay.sqlite` | Machine and invitation hashes, session summaries, claims, messages, requests, conversations, and receipts |
-| `Install-CopilotRelay.py` | Connector source with your server address and public certificate |
+| `Install-CopilotRelay.py` | Connector source with your server address, public certificate, and the agent skill |
 
 Keep these files out of Git. Give the container read access to `keys` and write access to `data`.
 On Linux, run setup with the same file ownership as the container process. The default container runs as root with all capabilities removed.
@@ -39,6 +39,24 @@ The installer stores a random credential in `~/.copilot/tools/copilot-relay/iden
 Keep this file private. Do not synchronize profiles between computers. The server stores a hash, not the credential.
 The installer adds `copilot-relay` to `~/.copilot/mcp-config.json` and appends guidance to `~/.copilot/copilot-instructions.md`.
 It refuses to overwrite a different registration. Start a new session after installation.
+
+### GitHub pairing
+
+A computer that is signed in to your GitHub account can join without a code. To turn this on:
+
+1. Run setup with `--github OWNER`. Recreate the Relay container. The container needs outbound HTTPS access to `api.github.com`.
+2. Create a private repository with the name `CopilotRelay-setup`: `gh repo create CopilotRelay-setup --private --add-readme`
+3. Publish the installer there: `gh release create installer Install-CopilotRelay.py --repo OWNER/CopilotRelay-setup --title Installer --notes "Private Relay installer"`
+4. After each setup run, replace it: `gh release upload installer Install-CopilotRelay.py --repo OWNER/CopilotRelay-setup --clobber`
+
+The installer creates a secret gist with the computer name and the hash of its new random credential. Then it sends only the gist ID, the name, and the hash to Relay.
+Relay reads the gist from GitHub. It checks the owner, the contents, and an age of at most 5 minutes. The installer then deletes the gist.
+The GitHub token never leaves the new computer. Any program that can use your GitHub sign-in on the private network can add a computer.
+If GitHub pairing fails in a terminal, the installer asks for a code.
+
+### Remove a computer
+
+Select **Remove** beside the computer in the dashboard. It loses access immediately. Its sessions and claims are removed, but its mail stays.
 
 ## Delivery and privacy
 
@@ -69,11 +87,11 @@ SQLite stores message content as plain text on the server. Protect the disk and 
 
 Back up `data` and `keys` privately before upgrades. Use SQLite's backup API or stop the Relay service before copying the database.
 Run setup again without `--bootstrap` to refresh the installer. Recreate only the Relay container after changing mounted files.
-Run the updated installer on each computer. It reuses the local identity.
+Run the updated installer on each computer. It reuses the local identity and replaces the connector and the skill files.
 
 The generated server certificate lasts 365 days. Plan renewal before expiry.
 Changing the certificate or address requires a coordinated update of client trust and endpoint settings. A normal reinstall retains the old profile.
-To revoke a computer, remove its `devices` row or legacy hash file on the server. Revocation does not delete mail.
+To revoke a computer, [remove it](#remove-a-computer) in the dashboard. Revocation does not delete mail.
 Do not reuse a name until you have considered its previous mail and session addresses.
 
 ## Local checks

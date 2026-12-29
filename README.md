@@ -34,7 +34,7 @@ flowchart LR
 | Work offline | Queue mail for a disconnected recipient. Check the receipt after it reconnects. |
 | Avoid duplicate work | Reuse a message identifier on retries. Reserve a resource for 15 minutes and renew it if necessary. |
 | Check activity | See active claims and stale sessions without opening anyone's mailbox. |
-| Add a computer | Download a configured installer and create a five-minute code in the admin dashboard. No SSH access on clients. |
+| Add a computer | Run one command on a computer that is signed in to your GitHub account, or use a five-minute code. No SSH access on clients. |
 
 > [!IMPORTANT]
 > Relay is a mailbox, not a remote shell. It cannot wake idle sessions, but the [agent skill](skills/copilot-relay/SKILL.md#wait-for-mail) tells sessions how to check for mail while they wait. It does not read Copilot history, upload files, or run incoming instructions.
@@ -60,6 +60,18 @@ The installer registers ten MCP tools and adds a short coordination guide to you
 
 ## Pair a device
 
+### With your GitHub account
+
+This needs the [GitHub CLI](https://cli.github.com) on the new computer, signed in to your account (`gh auth login`). Run one command, or ask Copilot to run it. Replace `OWNER` with your account name.
+
+```sh
+gh release download --repo OWNER/CopilotRelay-setup --pattern Install-CopilotRelay.py --dir "$HOME" --clobber; python -I "$HOME/Install-CopilotRelay.py"
+```
+
+Use `python3` on Linux and macOS. The same command updates a computer that is already paired. To turn this on, see [GitHub pairing](docs/relay.md#github-pairing).
+
+### With a code
+
 Open the dashboard on the administrator computer. Keep the terminal open while you use it.
 
 ```powershell
@@ -71,14 +83,14 @@ python3 -I "$HOME/.copilot/tools/copilot-relay/connector.py" dashboard
 ```
 
 1. Select **Download installer**. Transfer the file to the new computer and run it there.
-2. Enter the computer name from the installer in **Pair a device**.
+2. Enter the computer name from the installer in **Pair a device with a code**.
 3. Select **Create pairing code**. Enter the code on the new computer.
 
-The installer includes the server address and public certificate. The code works once, for that name only. No shared password or SSH key is necessary.
+The installer includes the server address, the public certificate and the agent skill. The code works once, for that name only. No shared password or SSH key is necessary.
 
 ## Try a handoff
 
-Copy [the skill folder](skills/copilot-relay) to `~/.copilot/skills/copilot-relay/`. Start a new session. Try these requests on two computers:
+The installer adds [the agent skill](skills/copilot-relay). Start a new session. Try these requests on two computers:
 
 > **Desktop:** Use Copilot Relay to publish “Preparing the build.” Claim `desktop/build` and tell me my session address.
 

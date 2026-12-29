@@ -10,7 +10,10 @@ import secrets
 import sqlite3
 import ssl
 import time
+import urllib.error
+import urllib.request
 from contextlib import closing
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -18,6 +21,8 @@ DB = "/data/relay.sqlite"
 KEYS = Path("/keys")
 ADMIN = os.environ.get("RELAY_ADMIN", "")
 NETWORK = ipaddress.ip_network(os.environ.get("RELAY_NETWORK", "127.0.0.0/8"))
+GITHUB = os.environ.get("RELAY_GITHUB", "")  # Computers signed in to this account can join without a code.
+GIST_FILE = "copilot-relay.txt"
 INSTALLER = Path("/Install-CopilotRelay.py")
 BODY_LIMIT = 16384
 INBOX_LIMIT = 32768  # Body characters per read. Later mail stays queued.
@@ -29,7 +34,8 @@ QUIET_MINUTES = 60
 ID = r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS invitations(machine TEXT PRIMARY KEY, digest TEXT, expires INTEGER);
-CREATE TABLE IF NOT EXISTS devices(machine TEXT PRIMARY KEY, digest TEXT);
+CREATE TABLE IF NOT EXISTS devices(
+ machine TEXT PRIMARY KEY, digest TEXT, added INTEGER DEFAULT 0, via TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS peers(
  address TEXT PRIMARY KEY, status TEXT, summary TEXT, artifact TEXT, seen INTEGER);
 CREATE TABLE IF NOT EXISTS claims(
@@ -49,9 +55,10 @@ CREATE INDEX IF NOT EXISTS pending ON mail(recipient,ack,leased);
 def prepare(db):
     db.executescript(SCHEMA)
     # Conversations from before the quiet limit keep quiet=0, which means no limit.
-    columns = {row[1] for row in db.execute("PRAGMA table_info(conversations)")}
-    for name in {"quiet", "last"} - columns:
-        db.execute(f"ALTER TABLE conversations ADD COLUMN {name} INTEGER DEFAULT 0")
+    for table, name, kind in (("conversations", "quiet", "INTEGER DEFAULT 0"), ("conversations", "last", "INTEGER DEFAULT 0"),
+                              ("devices", "added", "INTEGER DEFAULT 0"), ("devices", "via", "TEXT DEFAULT ''")):
+        if name not in {row[1] for row in db.execute(f"PRAGMA table_info({table})")}:
+            db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
 
 
 def field(args, key, pattern=ID, default=None):
@@ -74,11 +81,27 @@ def message_body(args):
 
 
 def credential(db, machine):
-    key = KEYS / (machine + ".sha256")
-    if key.is_file():
-        return key.read_text().strip()
+    # A row wins over a legacy key file. An empty digest marks a removed legacy computer.
     row = db.execute("SELECT digest FROM devices WHERE machine=?", (machine,)).fetchone()
-    return row[0] if row else None
+    if row:
+        return row[0] or None
+    key = KEYS / (machine + ".sha256")
+    return key.read_text().strip() if key.is_file() else None
+
+
+def computers(db):
+    found = {p.stem: {"machine": p.stem, "added": 0, "via": ""} for p in KEYS.glob("*.sha256")}
+    for name, digest, added, via in db.execute("SELECT machine,digest,added,via FROM devices").fetchall():
+        found.pop(name, None)
+        if digest:
+            found[name] = {"machine": name, "added": added, "via": via}
+    return [found[name] for name in sorted(found)]
+
+
+def add_device(db, machine, digest, via):
+    db.execute("INSERT OR REPLACE INTO devices(machine,digest,added,via) VALUES(?,?,?,?)",
+               (machine, digest, int(time.time()), via))
+    return {"machine": machine}
 
 
 def register(db, args):
@@ -90,8 +113,43 @@ def register(db, args):
                           (target, hashlib.sha256(code.encode()).hexdigest(), int(time.time())))
     if not consumed.rowcount or credential(db, target):
         raise ValueError("Invalid, expired or used invitation")
-    db.execute("INSERT INTO devices VALUES(?,?)", (target, digest))
-    return {"machine": target}
+    return add_device(db, target, digest, "code")
+
+
+def fetch_gist(gist):
+    call = urllib.request.Request("https://api.github.com/gists/" + gist, headers={
+        "User-Agent": "copilot-relay", "Accept": "application/vnd.github+json"})
+    try:
+        with urllib.request.urlopen(call, timeout=5) as response:
+            return json.loads(response.read(1000000))
+    except urllib.error.HTTPError as exc:
+        raise ValueError("GitHub proof not found" if exc.code == 404 else
+                         f"GitHub refused the check (HTTP {exc.code}). Try again later") from exc
+    except OSError as exc:
+        raise ValueError("Relay cannot reach GitHub") from exc
+
+
+def check_owner(args):
+    """Accept a fresh gist of the owner that names this computer and the hash of its new credential."""
+    if not GITHUB:
+        raise ValueError("GitHub pairing is not configured")
+    target = field(args, "machine", r"[A-Z0-9][A-Z0-9_.-]{0,95}")
+    digest = field(args, "digest", "[0-9a-f]{64}")
+    gist = fetch_gist(field(args, "gist", "[0-9a-f]{20,64}"))
+    if ((gist.get("owner") or {}).get("login") or "").lower() != GITHUB.lower():
+        raise ValueError("This GitHub account cannot join this Relay")
+    text = (gist["files"].get(GIST_FILE) or {}).get("content")
+    age = time.time() - datetime.fromisoformat(gist["created_at"].replace("Z", "+00:00")).timestamp()
+    if text != f"copilot-relay {target} {digest}" or abs(age) > 300:
+        raise ValueError("GitHub proof does not match this computer or is too old")
+
+
+def join(db, args):
+    """Add a computer after check_owner accepted the same arguments."""
+    db.execute("BEGIN IMMEDIATE")
+    if credential(db, args["machine"]):
+        raise ValueError("Machine already enrolled. Remove it in the dashboard first")
+    return add_device(db, args["machine"], args["digest"], "GitHub")
 
 
 def number(args, key, low, high, default=None):
@@ -245,12 +303,23 @@ def operate(db, machine, op, args):
             digest = field(args, "digest", "[0-9a-f]{64}")
         run("INSERT OR REPLACE INTO invitations VALUES(?,?,?)", (target, digest, now+300))
         return result
+    if op == "remove":
+        if machine != ADMIN:
+            raise ValueError("Only the administrator can remove computers")
+        target = field(args, "machine", r"[A-Z0-9][A-Z0-9_.-]{0,95}")
+        if target == ADMIN or not credential(db, target):
+            raise ValueError("Cannot remove this computer")
+        run("DELETE FROM devices WHERE machine=?", (target,))
+        if credential(db, target):
+            run("INSERT INTO devices(machine,digest) VALUES(?,'')", (target,))
+        run("DELETE FROM peers WHERE substr(address,1,?)=?", (len(target)+1, target + "/"))
+        run("DELETE FROM claims WHERE substr(owner,1,?)=?", (len(target)+1, target + "/"))
+        return {"removed": target}
     if op == "directory":
         peers = [dict(r, stale=now-r["seen"] >= 150)
                  for r in run("SELECT * FROM peers ORDER BY address")]
         claims = [dict(r) for r in run("SELECT * FROM claims WHERE expires>?", (now,))]
-        machines = sorted({p.stem for p in KEYS.glob("*.sha256")} |
-                          {row[0] for row in run("SELECT machine FROM devices")})
+        machines = [c["machine"] for c in computers(db)]
         return {"machine": machine, "machines": machines, "peers": peers, "claims": claims, "now": now}
 
     me = machine + "/" + field(args, "session")
@@ -347,9 +416,21 @@ def dashboard(state, nonce):
     div{overflow:auto}td:first-child{min-width:12em}summary{cursor:pointer}
     </style><b>● &nbsp; PRIVATE NETWORK</b><h1>Copilot Relay</h1>
     <small>Refreshes every 30 seconds &middot; Stale after 150 seconds &middot; No message contents</small>"""
-    page += "<p>Enrolled: " + html.escape(", ".join(state["machines"])) + "</p>"
-    if state["machine"] == ADMIN:
-        page += """<section><h2>Pair a device</h2>
+    admin = state["machine"] == ADMIN
+    page += "<h2>Computers</h2><div><table><tr><th>name</th><th>added</th><th>paired with</th><th></th></tr>"
+    for c in state["computers"]:
+        added = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(c["added"])) if c["added"] else "—"
+        name = html.escape(c["machine"])
+        button = f'<button data-remove="{name}">Remove</button>' if admin and c["machine"] != ADMIN else ""
+        page += f"<tr><td>{name}</td><td>{added}</td><td>{html.escape(c['via']) or '—'}</td><td>{button}</td></tr>"
+    page += "</table></div>"
+    if admin and GITHUB:
+        page += f"""<section><h2>Add a computer with GitHub</h2>
+        <p>Run this on the new computer. Its GitHub CLI must be signed in as {html.escape(GITHUB)}. Use python3 on Linux and macOS.</p>
+        <code>gh release download --repo {html.escape(GITHUB)}/CopilotRelay-setup --pattern Install-CopilotRelay.py --dir "$HOME" --clobber; python -I "$HOME/Install-CopilotRelay.py"</code>
+        </section><br>"""
+    if admin:
+        page += """<section><h2>Pair a device with a code</h2>
         <p><a href="?installer" download="Install-CopilotRelay.py">Download installer</a>
         &middot; Run it on the new computer. Enter the name it shows below.</p>
         <form id="pair"><label for="machine">Computer name</label><br>
@@ -358,6 +439,18 @@ def dashboard(state, nonce):
         <output aria-live="polite"></output><small id="hint">One use, five minutes. A new code replaces the previous code for this name.</small>
         </section>"""
     page += f'<script nonce="{nonce}">' + """
+    for(const button of document.querySelectorAll('[data-remove]')) button.onclick=async()=>{
+      const machine=button.dataset.remove;
+      if(!confirm(`Remove ${machine}? It loses access to Relay until you pair it again.`)) return;
+      button.disabled=true;
+      try {
+        const res=await fetch(location.pathname,{method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({op:'remove',machine})});
+        const data=await res.json();
+        if(!res.ok) throw Error(data.error || 'Could not remove the computer');
+        location.reload();
+      } catch(error){alert(error.message);button.disabled=false}
+    };
     const form=document.querySelector('#pair'), field=document.querySelector('#machine');
     let timer, busy=false;
     setInterval(()=>{if(!busy && !field?.value && !form?.contains(document.activeElement)) location.reload()},30000);
@@ -438,10 +531,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         try:
-            enrolling = self.command == "POST" and self.path == "/enroll"
+            enrolling = self.command == "POST" and self.path in ("/enroll", "/join")
             if self.command == "GET" and self.path in ("/", "/?installer"):
                 args, op = {}, "directory"
-            elif self.command == "POST" and self.path in ("/", "/api", "/enroll") and self.headers.get_content_type() == "application/json":
+            elif self.command == "POST" and self.path in ("/", "/api", "/enroll", "/join") and self.headers.get_content_type() == "application/json":
                 size = int(self.headers.get("Content-Length", "0"))
                 limit = REQUEST_LIMIT if self.path == "/api" else 16384
                 if not 0 < size <= limit:
@@ -451,7 +544,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("Expected object")
                 if not enrolling:
                     op = field(args, "op")
-                    if self.path == "/" and op != "pair":
+                    if self.path == "/" and op not in ("pair", "remove"):
                         raise ValueError("Expected pairing request")
             else:
                 return self.respond(404, {"error": "Unknown endpoint"})
@@ -463,9 +556,16 @@ class Handler(BaseHTTPRequestHandler):
                     if machine != ADMIN:
                         return self.respond(403, {"error": "Administrator required"})
                     return self.respond(200, INSTALLER.read_bytes(), download=True)
+            if self.path == "/join":
+                check_owner(args)
             with closing(sqlite3.connect(DB)) as db, db:
                 db.row_factory = sqlite3.Row
-                result = register(db, args) if enrolling else operate(db, machine, op, args)
+                if enrolling:
+                    result = (join if self.path == "/join" else register)(db, args)
+                else:
+                    result = operate(db, machine, op, args)
+                if self.command == "GET":
+                    result["computers"] = computers(db)
             if self.command == "GET":
                 nonce = secrets.token_urlsafe()
                 return self.respond(200, dashboard(result, nonce), nonce)

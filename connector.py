@@ -6,10 +6,13 @@ import json
 import os
 import re
 import secrets
+import shutil
 import socket
 import ssl
+import subprocess
 import sys
 import threading
+import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -19,6 +22,7 @@ ROOT = HOME / "tools" / "copilot-relay"
 PROFILE = ROOT / "identity.json"
 HOST = None
 CERT = None  # Replaced with the public certificate in the installer.
+SKILL = None  # Replaced with the skill files in the installer.
 BODY_LIMIT = 16384  # Matches server.py.
 GUIDE = """## Cross-machine coordination
 
@@ -41,12 +45,12 @@ def request(profile, op, **args):
         raise ValueError("Use the installer from your Relay administrator")
     conn = http.client.HTTPSConnection(host, 18443, context=context, timeout=7)
     headers = {"Content-Type": "application/json"}
-    if op != "enroll":
+    if op not in ("enroll", "join"):
         credentials = profile["machine"] + ":" + profile["token"]
         headers["Authorization"] = "Basic " + base64.b64encode(credentials.encode()).decode()
     try:
-        if op == "enroll":
-            conn.request("POST", "/enroll", json.dumps(args), headers)
+        if op in ("enroll", "join"):
+            conn.request("POST", "/" + op, json.dumps(args), headers)
         elif op in ("dashboard", "page", "installer"):
             conn.request("GET", "/?installer" if op == "installer" else "/", headers=headers)
         else:
@@ -72,11 +76,46 @@ def invite(machine):
     print(f"{machine} only. Valid for five minutes:", "-".join(code[i:i+4] for i in range(0, 24, 4)))
 
 
+def gh(*args, data=None):
+    command = [shutil.which("gh"), "api", "--hostname", "github.com", *args]
+    done = subprocess.run(command, input=data, capture_output=True, text=True, encoding="utf8", timeout=30)
+    if done.returncode:
+        raise ValueError("GitHub CLI failed: " + (done.stderr.strip() or done.stdout.strip()))
+    return done.stdout
+
+
+def join(profile):
+    """Prove the GitHub account with a short-lived secret gist. The GitHub token stays on this computer."""
+    if not shutil.which("gh"):
+        raise ValueError("Install the GitHub CLI (https://cli.github.com) and run: gh auth login")
+    machine = profile["machine"]
+    digest = hashlib.sha256(profile["token"].encode()).hexdigest()
+    try:
+        gist = json.loads(gh("gists", "--method", "POST", "--input", "-", data=json.dumps({
+            "public": False, "description": "Temporary Copilot Relay pairing proof",
+            "files": {"copilot-relay.txt": {"content": f"copilot-relay {machine} {digest}"}}})))["id"]
+    except ValueError as exc:
+        raise ValueError(f"{exc}\nSign in with: gh auth login --scopes gist") from exc
+    try:
+        for attempt in range(4):
+            try:
+                return request(profile, "join", machine=machine, digest=digest, gist=gist)
+            except ValueError as exc:
+                if str(exc) != "GitHub proof not found" or attempt == 3:
+                    raise
+            time.sleep(2)
+    finally:
+        try:
+            gh("gists/" + gist, "--method", "DELETE")
+        except (ValueError, OSError, subprocess.SubprocessError):
+            print("Delete the temporary gist: https://gist.github.com/" + gist, file=sys.stderr)
+
+
 def enroll(machine):
     if not re.fullmatch("[A-Z0-9][A-Z0-9_.-]{0,95}", machine):
         raise ValueError("Invalid machine name")
-    if not CERT or not sys.stdin.isatty():
-        raise SystemExit("Run the certificate installer in an interactive terminal.")
+    if not CERT:
+        raise SystemExit("Use the installer from your Relay administrator.")
     pending = ROOT / "pending.json"
     recovering = pending.exists()
     if not recovering:
@@ -95,6 +134,15 @@ def enroll(machine):
         else:
             pending.rename(PROFILE)
             return
+    try:
+        join(profile)
+        request(profile, "directory")
+        pending.rename(PROFILE)
+        return
+    except (ValueError, subprocess.SubprocessError) as exc:
+        if not sys.stdin.isatty():
+            raise SystemExit(f"Could not pair {machine} with GitHub: {exc}") from exc
+        print(f"Could not pair {machine} with GitHub: {exc}\nUse a pairing code from the dashboard instead.")
     try:
         code = getpass.getpass(f"{machine} pairing code: ").strip().replace("-", "").upper()
         request(profile, "enroll", machine=machine, code=code,
@@ -115,6 +163,10 @@ def install():
     source = Path(__file__).read_bytes()
     if not script.exists() or script.read_bytes() != source:
         script.write_bytes(source)
+    for name, text in (SKILL or {}).items():
+        target = HOME / "skills" / "copilot-relay" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf8")
     config = HOME / "mcp-config.json"
     old = config.read_bytes() if config.exists() else b"{}"
     obj = json.loads(old)
@@ -277,9 +329,9 @@ def dashboard(profile):
                 if not 0 < size <= 1024:
                     raise ValueError("Invalid size")
                 args = json.loads(self.rfile.read(size))
-                if not isinstance(args, dict) or args.get("op") != "pair":
+                if not isinstance(args, dict) or args.get("op") not in ("pair", "remove"):
                     raise ValueError("Expected pairing request")
-                result = request(profile, "pair", machine=args.get("machine"))
+                result = request(profile, args["op"], machine=args.get("machine"))
                 self.send_response(200)
             except ValueError as exc:
                 result = {"error": str(exc)}
