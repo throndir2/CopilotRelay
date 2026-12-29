@@ -64,7 +64,7 @@ def main():
             parser.error("Use a private terminal for the first pairing code")
         server.KEYS = keys
         with sqlite3.connect("data/relay.sqlite") as db:
-            db.executescript(server.SCHEMA)
+            server.prepare(db)
             db.execute("BEGIN IMMEDIATE")
             if server.credential(db, args.admin):
                 parser.error("Administrator already paired. Use the dashboard.")

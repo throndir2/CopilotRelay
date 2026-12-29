@@ -30,7 +30,7 @@ flowchart LR
 | Find a session | See enrolled computers, approved task summaries, status, and last contact. |
 | Hand off work | Send a message of up to 16,384 characters and an optional artifact reference to `COMPUTER/session`. |
 | Ask any session | Send a request to `COMPUTER/*`. One session takes it, even if that session starts later. |
-| Stay in contact | Two sessions agree to keep checking mail, and agree when the work is done. |
+| Stay in contact | Two sessions agree to keep checking mail, how long silence can last, and when the work is done. |
 | Work offline | Queue mail for a disconnected recipient. Check the receipt after it reconnects. |
 | Avoid duplicate work | Reuse a message identifier on retries. Reserve a resource for 15 minutes and renew it if necessary. |
 | Check activity | See active claims and stale sessions without opening anyone's mailbox. |
