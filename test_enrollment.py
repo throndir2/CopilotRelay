@@ -1,9 +1,10 @@
 import hashlib
+import runpy
 import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import connector
 import server
@@ -98,3 +99,27 @@ class Messages(unittest.TestCase):
         ids = [self.send("x"*server.BODY_LIMIT, str(i))["id"] for i in range(3)]
         self.assertEqual([m["id"] for m in self.call("inbox")["messages"]], ids[:2])
         self.assertEqual([m["id"] for m in self.call("inbox")["messages"]], ids[2:])
+
+
+class Waiting(unittest.TestCase):
+    def setUp(self):
+        script = Path(__file__).with_name("skills") / "copilot-relay" / "scripts" / "wait_mail.py"
+        self.wait = runpy.run_path(str(script))["wait"]
+        self.now = 0
+        self.enterContext(patch("time.time", side_effect=lambda: self.now))
+        self.enterContext(patch("time.sleep", side_effect=self.advance))
+
+    def advance(self, seconds):
+        self.now += seconds
+
+    def test_survives_outage_until_mail(self):
+        mail = {"messages": [{"id": 1}]}
+        read = Mock(side_effect=[OSError("offline"), ValueError("Storage unavailable"), {"messages": []}, mail])
+        self.assertEqual(self.wait(read, 5, 30), mail)
+        self.assertEqual(self.now, 90)
+
+    def test_stops_at_limit_or_rejection(self):
+        self.assertTrue(self.wait(lambda: {"messages": []}, 1, 30)["expired"])
+        self.assertEqual(self.now, 60)
+        with self.assertRaisesRegex(ValueError, "Authentication"):
+            self.wait(Mock(side_effect=ValueError("Authentication required")), 1, 30)

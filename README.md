@@ -35,7 +35,7 @@ flowchart LR
 | Add a computer | Download a configured installer and create a five-minute code in the admin dashboard. No SSH access on clients. |
 
 > [!IMPORTANT]
-> Relay is a mailbox, not a remote shell. It cannot wake idle sessions. It does not read Copilot history, upload files, or run incoming instructions.
+> Relay is a mailbox, not a remote shell. It cannot wake idle sessions, but the [agent skill](skills/copilot-relay/SKILL.md#wait-for-mail) tells sessions how to check for mail while they wait. It does not read Copilot history, upload files, or run incoming instructions.
 
 ## Get started
 
