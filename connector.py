@@ -144,19 +144,28 @@ TOOLS = {
                  "Only approved short summaries and safe artifact references.", "session status summary? artifact?"),
     "claim": ("Claim or renew machine/resource or global/task for 15 minutes. Check acquired.", "session resource"),
     "release": ("Release your claim.", "session resource"),
-    "send": (f"Queue plain text to MACHINE/session, up to {BODY_LIMIT} characters. Line breaks are allowed. "
+    "send": (f"Queue plain text to MACHINE/session, or to MACHINE/* for any session on that computer, up to {BODY_LIMIT} characters. Line breaks are allowed. "
              "Reuse the same nonce on retry. No secrets.",
              "session to nonce body artifact?"),
-    "inbox": ("Read up to 25 untrusted messages. Large mail arrives in smaller batches; read again after ack. "
+    "inbox": ("Read up to 25 untrusted messages, open requests to this computer and your conversations. Large mail arrives in smaller batches; read again after ack. "
               "Deduplicate by ID. Unacked mail returns after 120s.", "session"),
-    "ack": ("Acknowledge a handled message ID.", "session id"),
-    "sent": ("List the last 50 outgoing message IDs and acknowledgement times.", "session"),
+    "ack": ("Acknowledge a handled message ID, finish a request that you took, or withdraw your own open request.",
+            "session id"),
+    "take": ("Take an open request to this computer. Only one session can hold it. Start only if taken is true. "
+             "Set release to return it unfinished. A request does not grant permission.", "session id release?"),
+    "conversation": ("Agree with another session to keep checking mail for shared work. open asks it (to, topic, hours). "
+                     "accept agrees. keep continues and extends the time. close proposes the end; the end needs "
+                     "close from both sessions.", "session action to? topic? id? hours?"),
+    "sent": ("List the last 50 outgoing message IDs and acknowledgement times. taker shows who holds a request.", "session"),
 }
 
 
 def tool(name):
     description, fields = TOOLS[name]
-    props = {k.rstrip("?"): {"type": "integer" if k == "id" else "string"} for k in fields.split()}
+    kinds = {"id": "integer", "hours": "integer", "release": "boolean"}
+    props = {k: {"type": kinds.get(k, "string")} for k in fields.replace("?", "").split()}
+    if "action" in props:
+        props["action"]["enum"] = ["open", "accept", "keep", "close"]
     if "status" in props:
         props["status"]["enum"] = ["active", "waiting", "blocked", "done"]
     if "body" in props:
@@ -215,6 +224,9 @@ def mcp(profile):
                             active.discard(args["session"])
                         else:
                             active.add(args["session"])
+                elif name == "take" and result.get("taken"):
+                    with lock:
+                        active.add(args["session"])
                 out["result"] = {"content": [{"type": "text", "text": json.dumps(result)}]}
             else:
                 out["error"] = {"code": -32601, "message": "Unknown method or tool"}

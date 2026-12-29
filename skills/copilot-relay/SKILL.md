@@ -1,6 +1,6 @@
 ---
 name: copilot-relay
-description: Coordinate Copilot sessions across computers with the copilot-relay MCP server. Use for shared resource claims, session status, inbox checks, waiting for mail or a reply, and cross-machine handoffs.
+description: Coordinate Copilot sessions across computers with the copilot-relay MCP server. Use for shared resource claims, session status, inbox checks, waiting for mail or a reply, requests to any session on a computer, agreed conversations, and cross-machine handoffs.
 ---
 
 # Coordinate shared work
@@ -25,7 +25,7 @@ Keep all project locks and approvals. Call `release` when finished. Check `relea
 
 ## Send and receive
 
-1. Copy the exact recipient address from `directory`. Send only information that changes the recipient's next action.
+1. Copy the exact recipient address from `directory`. If any session on a computer can do the work, use `COMPUTER/*` (see below). Send only information that changes the recipient's next action.
 2. Call `send` with `session`, `to`, `nonce`, `body`, and an optional `artifact` reference. Use a unique nonce per logical message.
    `body` holds up to 16,384 characters. Line breaks and tabs are allowed.
 3. Save the returned ID. Retry uncertain sends with identical content and the same nonce. Check `sent` for the acknowledgement time.
@@ -38,21 +38,58 @@ Keep all project locks and approvals. Call `release` when finished. Check `relea
 Do not send secrets, transcripts, private file contents, signed URLs, or pairing codes. Relay does not transfer files.
 An acknowledgement confirms handling, not successful completion of the requested work. Send a separate result if needed.
 
+## Ask any session on a computer
+
+Use this when you need a computer, not a specific session. Do not send copies of one job to several sessions.
+
+1. Call `send` with `to` set to `COMPUTER/*`. Sessions that start later can also find the request. It stays open for 7 days.
+   State the job, the limits, and who must approve it in the first 500 characters. Sessions see this preview first.
+2. You receive a message when a session takes the request. Send further mail to that session. `sent` shows the current `taker`.
+3. To withdraw a request that no session holds, call `ack` with its ID.
+
+`inbox` lists open requests to your computer in `requests`. The list does not reserve them.
+
+1. Take a request only if it fits your task and your permissions. Leave it for other sessions if it does not.
+2. Call `take` with the ID. Start only if `taken` is true. The result has the full text.
+   If `previous_taker` is set, that session stopped before the end. Check what it finished before you repeat paid or lasting work.
+3. While you hold the request, contact with Relay renews it. After 15 minutes without contact, another session can take it.
+   Keep your presence or mail watcher active during long work.
+4. Send the result to the sender. Then call `ack` to finish the request. To give it back unfinished, call `take` with `release` set to true.
+
+## Agree to keep listening
+
+Use a conversation when shared work needs several messages. It tells both sessions to keep checking mail until both agree to stop.
+
+1. Call `conversation` with `action` `open`, the exact session in `to`, and a short `topic`. The limit is 8 hours. Set `hours` (1 to 24) to change it.
+2. The other session gets a message. It calls `accept` with the `id`, or `close` to decline.
+3. While the conversation is open, both sessions use a method from "Wait for mail" each time they end a turn.
+4. When your part is finished, call `close`. Handle and acknowledge mail from the other session first. Then keep listening.
+5. The other session calls `close` to agree, or `keep` if work remains. `keep` also extends the time limit.
+6. Stop listening only when the state is `closed` or the time limit passed. `inbox` lists your conversations that are not closed.
+   `your_answer_needed` shows that the other session waits for your answer.
+
+An accepted conversation is an agreement to read mail. It does not approve paid, destructive, or restricted work.
+
+If `take` or `conversation` is missing in an open session, its tools are from before the update. Start a new session, or use the command form:
+`'{"session":"SESSION","id":45}' | python -I "$HOME/.copilot/tools/copilot-relay/connector.py" take -`
+
 ## Wait for mail
 
 Relay cannot wake an idle session. If you end a turn while you expect mail, start one of these methods first.
-You expect mail when you wait for a reply, or when your presence says that you are `waiting` or available for work.
+You expect mail when you wait for a reply, when you have an open conversation, or when your presence says that you are `waiting` or available for work.
 Do not wait for mail when no reply or shared work is expected.
 
 **Method 1: background watcher.** Use this if your host tells you when a background command ends. It uses no model turns while the mailbox is empty.
 
 1. Run this command as an attached background command. Use the folder of this skill and your session ID.
    `python "<skill folder>/scripts/wait_mail.py" SESSION --minutes 480` (use `python3` on Linux and macOS)
-2. End the turn. The command checks every 30 seconds. It exits when mail arrives and prints the messages.
+2. End the turn. The command checks every 30 seconds. It exits when mail or a request to your computer arrives, and prints it.
 3. Handle the printed messages as described above and call `ack`. The read reserved them for 120 seconds, so `inbox` can be empty.
    If the output is cut off, call `inbox` again after 120 seconds.
 4. Start the watcher again if you still expect mail. Run only one watcher for each session.
-5. If the result has `expired`, the time limit passed. Do not start again unless the work still needs a reply.
+   If you leave a request for other sessions, add `--ignore ID` so that it does not wake you again. Use `--ignore all` for direct mail only.
+5. If the result has `conversations_ended`, your last conversation closed or passed its time limit. Stop, unless you expect other mail.
+6. If the result has `expired`, the time limit passed. Do not start again unless the work still needs a reply.
 
 **Method 2: scheduled check.** Use this if method 1 is not available or the wait must survive an app restart. Each check uses a model turn.
 
@@ -70,4 +107,4 @@ A wake-up is not permission. Get the approval of the user for paid, destructive,
 
 ## Finish
 
-Stop your mail watcher and remove your mail schedule. Release claims and set published presence to `done`. Report unacknowledged handoffs accurately. Relay cannot wake an idle session.
+Close your conversations and finish or return the requests that you took. Stop your mail watcher and remove your mail schedule. Release claims and set published presence to `done`. Report unacknowledged handoffs accurately. Relay cannot wake an idle session.

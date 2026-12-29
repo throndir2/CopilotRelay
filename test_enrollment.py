@@ -78,9 +78,9 @@ class Messages(unittest.TestCase):
         self.db.execute("INSERT INTO devices VALUES('TEST','x')")
         self.db.commit()
 
-    def call(self, op, machine="TEST", **args):
+    def call(self, op, machine="TEST", session="s", **args):
         with self.db:
-            return server.operate(self.db, machine, op, dict(args, session="s"))
+            return server.operate(self.db, machine, op, dict(args, session=session))
 
     def send(self, body, nonce="n"):
         return self.call("send", "DESK", to="TEST/s", nonce=nonce, body=body)
@@ -100,6 +100,69 @@ class Messages(unittest.TestCase):
         self.assertEqual([m["id"] for m in self.call("inbox")["messages"]], ids[:2])
         self.assertEqual([m["id"] for m in self.call("inbox")["messages"]], ids[2:])
 
+    def test_request_has_one_taker_and_returns_after_silence(self):
+        clock = self.enterContext(patch("server.time.time", return_value=1000))
+        job = dict(to="TEST/*", nonce="job", body="Render it")
+        rid = self.call("send", "DESK", **job)["id"]
+        listed = self.call("inbox", session="late")["requests"]
+        self.assertEqual([(r["id"], r["preview"]) for r in listed], [(rid, "Render it")])
+        self.assertEqual(self.call("take", session="late", id=rid)["body"], "Render it")
+        self.assertFalse(self.call("take", session="other", id=rid)["taken"])
+        self.assertEqual(self.call("inbox", session="other")["requests"], [])
+        self.assertEqual(self.call("send", "DESK", **job)["id"], rid)
+        with self.assertRaises(ValueError):
+            self.call("ack", "DESK", id=rid)
+        clock.return_value = 1800
+        self.call("heartbeat", session="late")
+        clock.return_value = 2600
+        self.assertFalse(self.call("take", session="other", id=rid)["taken"])
+        clock.return_value = 2700
+        self.assertEqual(self.call("take", session="other", id=rid)["previous_taker"], "TEST/late")
+        with self.assertRaises(ValueError):
+            self.call("ack", session="late", id=rid)
+        self.call("ack", session="other", id=rid)
+        self.assertFalse(self.call("take", session="late", id=rid)["taken"])
+        self.assertIn("I took request", self.call("inbox", "DESK")["messages"][0]["body"])
+
+    def test_request_can_be_returned_or_withdrawn(self):
+        rid = self.call("send", "DESK", to="TEST/*", nonce="job", body="Render it")["id"]
+        self.call("take", id=rid)
+        self.assertTrue(self.call("take", id=rid, release=True)["released"])
+        self.assertEqual(self.call("inbox")["requests"][0]["previous_taker"], "TEST/s")
+        self.call("ack", "DESK", id=rid)
+        self.assertEqual(self.call("inbox")["requests"], [])
+
+    def test_conversation_closes_only_when_both_agree(self):
+        self.db.execute("INSERT INTO devices VALUES('DESK','x')")
+        self.db.commit()
+        talk = lambda machine, action, **args: self.call("conversation", machine, action=action, **args)
+        cid = talk("DESK", "open", to="TEST/s", topic="Hair")["id"]
+        self.assertEqual(talk("DESK", "open", to="TEST/s", topic="Hair")["id"], cid)
+        with self.assertRaises(ValueError):
+            talk("DESK", "accept", id=cid)
+        self.assertEqual(talk("TEST", "accept", id=cid)["state"], "open")
+        mid = self.send("Last result")["id"]
+        self.assertEqual(talk("DESK", "close", id=cid)["state"], "closing")
+        self.assertEqual(talk("DESK", "close", id=cid)["state"], "closing")
+        with self.assertRaisesRegex(ValueError, f"message {mid}"):
+            talk("TEST", "close", id=cid)
+        self.assertEqual(talk("TEST", "keep", id=cid)["state"], "open")
+        self.call("ack", id=mid)
+        talk("TEST", "close", id=cid)
+        self.assertTrue(self.call("inbox", "DESK")["conversations"][0]["your_answer_needed"])
+        self.assertEqual(talk("DESK", "close", id=cid)["state"], "closed")
+        self.assertEqual(self.call("inbox")["conversations"], [])
+
+    def test_conversation_time_limit(self):
+        self.db.execute("INSERT INTO devices VALUES('DESK','x')")
+        self.db.commit()
+        clock = self.enterContext(patch("server.time.time", return_value=1000))
+        cid = self.call("conversation", action="open", to="DESK/s", topic="Hair", hours=1)["id"]
+        clock.return_value = 4600
+        self.assertEqual(self.call("inbox", "DESK")["conversations"], [])
+        with self.assertRaisesRegex(ValueError, "expired"):
+            self.call("conversation", "DESK", action="accept", id=cid)
+
 
 class Waiting(unittest.TestCase):
     def setUp(self):
@@ -115,7 +178,7 @@ class Waiting(unittest.TestCase):
     def test_survives_outage_until_mail(self):
         mail = {"messages": [{"id": 1}]}
         read = Mock(side_effect=[OSError("offline"), ValueError("Storage unavailable"), {"messages": []}, mail])
-        self.assertEqual(self.wait(read, 5, 30), mail)
+        self.assertEqual(self.wait(read, 5, 30)["messages"], mail["messages"])
         self.assertEqual(self.now, 90)
 
     def test_stops_at_limit_or_rejection(self):
@@ -123,3 +186,10 @@ class Waiting(unittest.TestCase):
         self.assertEqual(self.now, 60)
         with self.assertRaisesRegex(ValueError, "Authentication"):
             self.wait(Mock(side_effect=ValueError("Authentication required")), 1, 30)
+
+    def test_requests_and_ended_conversations(self):
+        request = {"messages": [], "requests": [{"id": 5}]}
+        self.assertEqual(self.wait(lambda: request, 1, 30)["requests"], [{"id": 5}])
+        self.assertTrue(self.wait(lambda: request, 1, 30, ["5"])["expired"])
+        read = Mock(side_effect=[{"messages": [], "conversations": [{}]}, {"messages": [], "conversations": []}])
+        self.assertTrue(self.wait(read, 5, 30)["conversations_ended"])

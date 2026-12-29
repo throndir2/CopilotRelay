@@ -22,6 +22,9 @@ INSTALLER = Path("/Install-CopilotRelay.py")
 BODY_LIMIT = 16384
 INBOX_LIMIT = 32768  # Body characters per read. Later mail stays queued.
 REQUEST_LIMIT = 262144  # Fits a full body when JSON escapes each character as a 12-byte pair.
+TAKE_SECONDS = 900  # A taker without contact for this time loses the request.
+REQUEST_DAYS = 7
+PREVIEW = 500
 ID = r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS invitations(machine TEXT PRIMARY KEY, digest TEXT, expires INTEGER);
@@ -34,6 +37,9 @@ CREATE TABLE IF NOT EXISTS mail(
  id INTEGER PRIMARY KEY, sender TEXT, recipient TEXT, nonce TEXT, body TEXT,
  artifact TEXT, sent INTEGER, ack INTEGER, leased INTEGER DEFAULT 0,
  UNIQUE(sender,nonce));
+CREATE TABLE IF NOT EXISTS takes(mail INTEGER PRIMARY KEY, taker TEXT, seen INTEGER);
+CREATE TABLE IF NOT EXISTS conversations(
+ id INTEGER PRIMARY KEY, opener TEXT, partner TEXT, topic TEXT, state TEXT, turn TEXT, expires INTEGER);
 CREATE INDEX IF NOT EXISTS pending ON mail(recipient,ack,leased);
 """
 
@@ -78,6 +84,125 @@ def register(db, args):
     return {"machine": target}
 
 
+def number(args, key, low, high, default=None):
+    value = args.get(key, default)
+    if type(value) is not int or not low <= value <= high:
+        raise ValueError(f"Invalid {key}: use a whole number from {low} to {high}")
+    return value
+
+
+def notify(db, sender, recipient, kind, body, now):
+    """Queue a notice as ordinary mail, so that older clients also receive it. The colon keeps its nonce unique."""
+    db.execute("INSERT INTO mail(sender,recipient,nonce,body,artifact,sent) VALUES(?,?,?,?,'',?)",
+               (sender, recipient, f"{kind}:{secrets.token_hex(8)}", body, now))
+
+
+def open_requests(db, me, now):
+    """List requests to this computer that no live session has taken. The list does not reserve them."""
+    rows = db.execute("""SELECT mail.*, taker FROM mail LEFT JOIN takes ON takes.mail=mail.id
+                         WHERE recipient=? AND ack IS NULL AND sender!=? AND sent>?
+                         AND (taker IS NULL OR seen<=?) ORDER BY id LIMIT 25""",
+                      (me.split("/")[0] + "/*", me, now-REQUEST_DAYS*86400, now-TAKE_SECONDS))
+    return [dict(id=r["id"], sender=r["sender"], sent=r["sent"], artifact=r["artifact"],
+                 preview=r["body"][:PREVIEW], characters=len(r["body"]), previous_taker=r["taker"]) for r in rows]
+
+
+def take(db, me, args, now):
+    mid = number(args, "id", 1, 2**63-1)
+    row = db.execute("""SELECT mail.*, taker, seen FROM mail LEFT JOIN takes ON takes.mail=mail.id
+                        WHERE mail.id=? AND recipient=?""", (mid, me.split("/")[0] + "/*")).fetchone()
+    if not row or row["sender"] == me:
+        raise ValueError("Not a request to this computer from another session")
+    mine = row["taker"] == me and row["seen"] > 0
+    if args.get("release", False) is not False:
+        if args["release"] is not True:
+            raise ValueError("Invalid release")
+        if not mine or row["ack"]:
+            return {"id": mid, "released": False}
+        db.execute("UPDATE takes SET seen=0 WHERE mail=?", (mid,))
+        notify(db, me, row["sender"], "take", f"I returned request {mid}. Another session can take it.", now)
+        return {"id": mid, "released": True}
+    if row["ack"]:
+        return {"id": mid, "taken": False, "reason": "Finished or withdrawn"}
+    if not mine and row["taker"] and row["seen"] > now-TAKE_SECONDS:
+        return {"id": mid, "taken": False, "reason": "Taken by " + row["taker"]}
+    db.execute("INSERT OR REPLACE INTO takes VALUES(?,?,?)", (mid, me, now))
+    if not mine:
+        notify(db, me, row["sender"], "take", f"I took request {mid}. Send further mail about it to {me}.", now)
+    return {"id": mid, "taken": True, "sender": row["sender"], "body": row["body"], "artifact": row["artifact"],
+            "previous_taker": None if mine else row["taker"]}
+
+
+def conversations(db, me, now):
+    rows = db.execute("""SELECT * FROM conversations WHERE ? IN (opener,partner) AND state!='closed'
+                         AND expires>? ORDER BY id""", (me, now))
+    return [view(r, me) for r in rows]
+
+
+def view(row, me):
+    return {"id": row["id"], "with": row["partner"] if row["opener"] == me else row["opener"], "topic": row["topic"],
+            "state": row["state"], "your_answer_needed": row["turn"] == me, "expires": row["expires"]}
+
+
+def converse(db, me, args, now):
+    """Move a conversation through requested, open, closing and closed. `turn` names the session that must answer."""
+    action = field(args, "action", "open|accept|keep|close")
+    if action == "open":
+        to = field(args, "to", ID + "/" + ID)
+        topic = field(args, "topic", r"[^\x00-\x1f]{1,240}")
+        expires = now + number(args, "hours", 1, 24, 8)*3600
+        if to == me or not credential(db, to.split("/")[0]):
+            raise ValueError("Unknown destination session")
+        row = db.execute("""SELECT * FROM conversations WHERE topic=? AND state!='closed' AND expires>?
+                            AND ((opener=? AND partner=?) OR (opener=? AND partner=?))""",
+                         (topic, now, me, to, to, me)).fetchone()
+        if row:
+            return view(row, me)
+        cid = db.execute("INSERT INTO conversations(opener,partner,topic,state,turn,expires) VALUES(?,?,?,?,?,?)",
+                         (me, to, topic, "requested", to, expires)).lastrowid
+        notice = "Please keep checking your inbox for this work. Accept the conversation, or close it to decline."
+    else:
+        cid = number(args, "id", 1, 2**63-1)
+        row = db.execute("SELECT * FROM conversations WHERE id=? AND ? IN (opener,partner)", (cid, me)).fetchone()
+        if not row:
+            raise ValueError("Not in this conversation")
+        if row["state"] == "closed":
+            if action == "close":
+                return view(row, me)
+            raise ValueError("Conversation is closed")
+        if row["expires"] <= now:
+            raise ValueError("Conversation expired. Open another one if the work continues")
+        to, topic = view(row, me)["with"], row["topic"]
+        state, turn, expires = row["state"], row["turn"], row["expires"]
+        if action == "accept":
+            if state != "requested":
+                return view(row, me)
+            if turn != me:
+                raise ValueError("The other session must accept")
+            state, turn, notice = "open", None, "Accepted. I keep checking my inbox until we agree to close."
+        elif action == "keep":
+            if state == "requested":
+                raise ValueError("Accept the conversation first" if turn == me else "The other session must accept")
+            state, turn, expires = "open", None, max(expires, now + number(args, "hours", 1, 24, 8)*3600)
+            notice = "The work is not finished. Please keep checking your inbox."
+        else:
+            if state == "closing" and turn != me:
+                return view(row, me)
+            unread = db.execute("""SELECT id FROM mail WHERE sender=? AND recipient=? AND ack IS NULL
+                                   AND nonce NOT LIKE '%:%' ORDER BY id""", (to, me)).fetchone()
+            if unread and state != "requested":
+                raise ValueError(f"Handle and acknowledge message {unread['id']} from {to} before you close")
+            if state == "open":
+                state, turn = "closing", to
+                notice = "My part is finished. Close the conversation if you agree, or use keep if work remains."
+            else:
+                notice = "Closed. You can stop checking your inbox for this work."
+                state, turn = "closed", None
+        db.execute("UPDATE conversations SET state=?, turn=?, expires=? WHERE id=?", (state, turn, expires, cid))
+    notify(db, me, to, "conversation", f"Conversation {cid} ({topic}): {notice}", now)
+    return view(db.execute("SELECT * FROM conversations WHERE id=?", (cid,)).fetchone(), me)
+
+
 def operate(db, machine, op, args):
     now = int(time.time())
     run = db.execute
@@ -106,6 +231,8 @@ def operate(db, machine, op, args):
         return {"machine": machine, "machines": machines, "peers": peers, "claims": claims, "now": now}
 
     me = machine + "/" + field(args, "session")
+    renewed = run("""UPDATE takes SET seen=? WHERE taker=? AND seen>0
+                     AND mail IN (SELECT id FROM mail WHERE ack IS NULL)""", (now, me)).rowcount
     artifact = field(args, "artifact", r"[^\x00-\x1f]{0,512}", "")
     if op == "presence":
         status = field(args, "status", "active|waiting|blocked|done")
@@ -117,7 +244,7 @@ def operate(db, machine, op, args):
         return {"address": me, "seen": now}
     if op == "heartbeat":
         if not run("UPDATE peers SET seen=? WHERE address=? AND status!='done'",
-                   (now, me)).rowcount:
+                   (now, me)).rowcount and not renewed:
             raise ValueError("No active presence")
         return {"seen": now}
     if op in ("claim", "release"):
@@ -130,8 +257,12 @@ def operate(db, machine, op, args):
                WHERE owner=excluded.owner OR expires<=?""", (resource, me, now+900, now))
         row = run("SELECT * FROM claims WHERE resource=?", (resource,)).fetchone()
         return dict(row, acquired=row["owner"] == me)
+    if op == "take":
+        return take(db, me, args, now)
+    if op == "conversation":
+        return converse(db, me, args, now)
     if op == "send":
-        to = field(args, "to", ID + "/" + ID)
+        to = field(args, "to", ID + r"/(?:" + ID + r"|\*)")
         nonce = field(args, "nonce")
         body = message_body(args)
         if not credential(db, to.split("/")[0]):
@@ -152,19 +283,24 @@ def operate(db, machine, op, args):
                 break
             rows.append(row)
         db.executemany("UPDATE mail SET leased=? WHERE id=?", [(now+120, r["id"]) for r in rows])
-        return {"messages": [dict(r, leased=now+120) for r in rows]}
+        return {"messages": [dict(r, leased=now+120) for r in rows],
+                "requests": open_requests(db, me, now), "conversations": conversations(db, me, now)}
     if op == "ack":
         mid = args.get("id")
         if type(mid) is not int or not 0 < mid < 2**63:
             raise ValueError("Invalid id")
-        if not run("UPDATE mail SET ack=coalesce(ack,?) WHERE id=? AND recipient=?",
-                   (now, mid, me)).rowcount:
+        # A taker finishes its request. The sender can withdraw a request that no live session holds.
+        if not run("""UPDATE mail SET ack=coalesce(ack,?) WHERE id=? AND (recipient=?
+                      OR id IN (SELECT mail FROM takes WHERE taker=? AND seen>0)
+                      OR (sender=? AND recipient LIKE '%/*'
+                          AND id NOT IN (SELECT mail FROM takes WHERE seen>?)))""",
+                   (now, mid, me, me, me, now-TAKE_SECONDS)).rowcount:
             raise ValueError("Not in this mailbox")
         return {"acknowledged": mid}
     if op == "sent":
         return {"messages": [dict(r) for r in run(
-            "SELECT id,recipient,nonce,sent,ack FROM mail WHERE sender=? ORDER BY id DESC LIMIT 50",
-            (me,))]}
+            """SELECT id,recipient,nonce,sent,ack,taker FROM mail LEFT JOIN takes ON takes.mail=mail.id AND seen>?
+               WHERE sender=? ORDER BY id DESC LIMIT 50""", (now-TAKE_SECONDS, me))]}
     raise ValueError("Unknown operation")
 
 
