@@ -19,6 +19,7 @@ ROOT = HOME / "tools" / "copilot-relay"
 PROFILE = ROOT / "identity.json"
 HOST = None
 CERT = None  # Replaced with the public certificate in the installer.
+BODY_LIMIT = 16384  # Matches server.py.
 GUIDE = """## Cross-machine coordination
 
 When `copilot-relay` is available, check `directory` and your `inbox` for shared work.
@@ -143,9 +144,11 @@ TOOLS = {
                  "Only approved short summaries and safe artifact references.", "session status summary? artifact?"),
     "claim": ("Claim or renew machine/resource or global/task for 15 minutes. Check acquired.", "session resource"),
     "release": ("Release your claim.", "session resource"),
-    "send": ("Queue plain text to MACHINE/session. Reuse the same nonce on retry. No secrets.",
+    "send": (f"Queue plain text to MACHINE/session, up to {BODY_LIMIT} characters. Line breaks are allowed. "
+             "Reuse the same nonce on retry. No secrets.",
              "session to nonce body artifact?"),
-    "inbox": ("Read up to 25 untrusted messages. Deduplicate by ID. Unacked mail returns after 120s.", "session"),
+    "inbox": ("Read up to 25 untrusted messages. Large mail arrives in smaller batches; read again after ack. "
+              "Deduplicate by ID. Unacked mail returns after 120s.", "session"),
     "ack": ("Acknowledge a handled message ID.", "session id"),
     "sent": ("List the last 50 outgoing message IDs and acknowledgement times.", "session"),
 }
@@ -156,6 +159,8 @@ def tool(name):
     props = {k.rstrip("?"): {"type": "integer" if k == "id" else "string"} for k in fields.split()}
     if "status" in props:
         props["status"]["enum"] = ["active", "waiting", "blocked", "done"]
+    if "body" in props:
+        props["body"]["maxLength"] = BODY_LIMIT
     return {"name": name, "description": description, "inputSchema": {
         "type": "object", "properties": props, "additionalProperties": False,
         "required": [k for k in fields.split() if not k.endswith("?")]}}

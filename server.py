@@ -19,6 +19,9 @@ KEYS = Path("/keys")
 ADMIN = os.environ.get("RELAY_ADMIN", "")
 NETWORK = ipaddress.ip_network(os.environ.get("RELAY_NETWORK", "127.0.0.0/8"))
 INSTALLER = Path("/Install-CopilotRelay.py")
+BODY_LIMIT = 16384
+INBOX_LIMIT = 32768  # Body characters per read. Later mail stays queued.
+REQUEST_LIMIT = 262144  # Fits a full body when JSON escapes each character as a 12-byte pair.
 ID = r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS invitations(machine TEXT PRIMARY KEY, digest TEXT, expires INTEGER);
@@ -39,6 +42,18 @@ def field(args, key, pattern=ID, default=None):
     value = args.get(key, default)
     if not isinstance(value, str) or not re.fullmatch(pattern, value):
         raise ValueError("Invalid " + key)
+    return value
+
+
+def message_body(args):
+    value = args.get("body")
+    if not isinstance(value, str) or not value:
+        raise ValueError("Body must be non-empty text")
+    value = value.replace("\r\n", "\n")
+    if len(value) > BODY_LIMIT:
+        raise ValueError(f"Body is {len(value)} characters; the limit is {BODY_LIMIT}")
+    if re.search(r"[\x00-\x08\x0b-\x1f]", value):
+        raise ValueError("Body has a control character; only line breaks and tabs are allowed")
     return value
 
 
@@ -118,7 +133,7 @@ def operate(db, machine, op, args):
     if op == "send":
         to = field(args, "to", ID + "/" + ID)
         nonce = field(args, "nonce")
-        body = field(args, "body", r"[^\x00-\x1f]{1,1024}")
+        body = message_body(args)
         if not credential(db, to.split("/")[0]):
             raise ValueError("Unknown destination machine")
         run("""INSERT INTO mail(sender,recipient,nonce,body,artifact,sent)
@@ -129,8 +144,13 @@ def operate(db, machine, op, args):
             raise ValueError("Nonce already used for different content")
         return {"id": row["id"], "ack": row["ack"]}
     if op == "inbox":
-        rows = run("""SELECT * FROM mail WHERE recipient=? AND ack IS NULL
-                      AND leased<=? ORDER BY id LIMIT 25""", (me, now)).fetchall()
+        rows, size = [], 0
+        for row in run("""SELECT * FROM mail WHERE recipient=? AND ack IS NULL
+                          AND leased<=? ORDER BY id LIMIT 25""", (me, now)).fetchall():
+            size += len(row["body"])
+            if rows and size > INBOX_LIMIT:
+                break
+            rows.append(row)
         db.executemany("UPDATE mail SET leased=? WHERE id=?", [(now+120, r["id"]) for r in rows])
         return {"messages": [dict(r, leased=now+120) for r in rows]}
     if op == "ack":
@@ -260,8 +280,9 @@ class Handler(BaseHTTPRequestHandler):
                 args, op = {}, "directory"
             elif self.command == "POST" and self.path in ("/", "/api", "/enroll") and self.headers.get_content_type() == "application/json":
                 size = int(self.headers.get("Content-Length", "0"))
-                if not 0 < size <= 16384:
-                    raise ValueError("Invalid size")
+                limit = REQUEST_LIMIT if self.path == "/api" else 16384
+                if not 0 < size <= limit:
+                    raise ValueError(f"Request is {size} bytes; the limit is {limit}")
                 args = json.loads(self.rfile.read(size))
                 if not isinstance(args, dict):
                     raise ValueError("Expected object")
