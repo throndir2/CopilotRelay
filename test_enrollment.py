@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import connector
 import server
 
 
@@ -62,3 +63,38 @@ class Enrollment(unittest.TestCase):
         self.redeem()
         with self.assertRaises(ValueError):
             self.redeem()
+
+
+class Messages(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.enterContext(patch.object(server, "KEYS", Path(temp.name)))
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript(server.SCHEMA)
+        self.db.execute("INSERT INTO devices VALUES('TEST','x')")
+        self.db.commit()
+
+    def call(self, op, machine="TEST", **args):
+        with self.db:
+            return server.operate(self.db, machine, op, dict(args, session="s"))
+
+    def send(self, body, nonce="n"):
+        return self.call("send", "DESK", to="TEST/s", nonce=nonce, body=body)
+
+    def test_body(self):
+        limit = connector.tool("send")["inputSchema"]["properties"]["body"]["maxLength"]
+        body = "one\n\ttwo".ljust(limit, "x")
+        self.send(body)
+        self.assertEqual(self.call("inbox")["messages"][0]["body"], body)
+        with self.assertRaisesRegex(ValueError, f"{limit+1} characters; the limit is {limit}"):
+            self.send(body + "x", "long")
+        with self.assertRaisesRegex(ValueError, "control character"):
+            self.send("a\x1bb", "control")
+
+    def test_inbox_batches_large_mail(self):
+        ids = [self.send("x"*server.BODY_LIMIT, str(i))["id"] for i in range(3)]
+        self.assertEqual([m["id"] for m in self.call("inbox")["messages"]], ids[:2])
+        self.assertEqual([m["id"] for m in self.call("inbox")["messages"]], ids[2:])

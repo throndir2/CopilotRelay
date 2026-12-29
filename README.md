@@ -28,7 +28,7 @@ flowchart LR
 | Feature | How it works |
 | --- | --- |
 | Find a session | See enrolled computers, approved task summaries, status, and last contact. |
-| Hand off work | Send a short message and an optional artifact reference to `COMPUTER/session`. |
+| Hand off work | Send a message of up to 16,384 characters and an optional artifact reference to `COMPUTER/session`. |
 | Work offline | Queue mail for a disconnected recipient. Check the receipt after it reconnects. |
 | Avoid duplicate work | Reuse a message identifier on retries. Reserve a resource for 15 minutes and renew it if necessary. |
 | Check activity | See active claims and stale sessions without opening anyone's mailbox. |
@@ -92,6 +92,6 @@ Read the [operating guide](docs/relay.md) before storing sensitive project infor
 
 ## Contributing
 
-Run `python -m unittest -v test_enrollment` with Python 3.11+ for isolated pairing checks. No running server is necessary. Please use synthetic data in examples and reports.
+Run `python -m unittest -v test_enrollment` with Python 3.11+ for isolated pairing and message checks. No running server is necessary. Please use synthetic data in examples and reports.
 
 Independent community project. Not affiliated with GitHub or Microsoft. Released under the [MIT License](LICENSE).

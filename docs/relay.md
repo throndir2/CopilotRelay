@@ -47,6 +47,8 @@ The [skill](../skills/copilot-relay/SKILL.md) describes all eight tools. Pairing
 
 The server commits mail before confirming a send. A sender without a connection must retry with the same nonce.
 The recipient can be offline. A read reserves mail for 120 seconds. A crash before acknowledgement can cause another delivery.
+A message body holds up to 16,384 characters, including line breaks and tabs. The server rejects other control characters.
+One read returns up to 25 messages and 32,768 body characters. Later mail stays queued for the next read.
 Use message IDs to avoid repeating work. The `sent` tool shows the last 50 receipts. The database retains older messages.
 
 The connector sends a heartbeat every minute after a session publishes presence. After 150 seconds without contact, the dashboard marks the session stale.
