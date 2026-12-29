@@ -1,6 +1,6 @@
 # Run a private Relay
 
-**Code:** `setup_relay.py` (first device and installer), `compose.yaml` (service), `server.py` (HTTPS, SQLite and dashboard), `connector.py` (client), `test_enrollment.py`, `verify.py`
+**Code:** `setup_relay.py` (first device and installer), `compose.yaml` (service), `server.py` (HTTPS, SQLite and dashboard), `connector.py` (client), `skills/copilot-relay/scripts/wait_mail.py` (mail watcher), `test_enrollment.py`, `verify.py`
 
 **Last verified:** 2026-12-29
 
@@ -53,6 +53,8 @@ Use message IDs to avoid repeating work. The `sent` tool shows the last 50 recei
 
 The connector sends a heartbeat every minute after a session publishes presence. After 150 seconds without contact, the dashboard marks the session stale.
 Heartbeats indicate a running connector, not active work. They do not renew claims or poll mail.
+The skill's `wait_mail.py` reads one mailbox every 30 seconds with the installed connector and identity. It exits when mail arrives or after 8 hours.
+A host that reports finished background commands can then wake the session. The script does not acknowledge mail or run instructions.
 The dashboard displays summaries and artifact references to every enrolled computer. It does not show mail.
 All sessions that use the same machine credential share that machine's mail and authority. Use Relay only with trusted peers.
 SQLite stores message content as plain text on the server. Protect the disk and backups.
