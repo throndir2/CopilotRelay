@@ -65,6 +65,40 @@ class Enrollment(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.redeem()
 
+    def test_github_owner_can_join(self):
+        self.enterContext(patch.object(server, "GITHUB", "Owner"))
+        args = dict(machine="TEST", digest="a"*64, gist="b"*32)
+        def gist(owner="owner", text=f"copilot-relay TEST {'a'*64}", created="1970-01-01T00:01:00Z"):
+            return {"owner": {"login": owner}, "created_at": created, "files": {server.GIST_FILE: {"content": text}}}
+        fetch = self.enterContext(patch.object(server, "fetch_gist", return_value=gist()))
+        server.check_owner(args)
+        for bad in (gist(owner="other"), gist(text=f"copilot-relay OTHER {'a'*64}"), dict(gist(), owner=None),
+                    gist(text=f"copilot-relay TEST {'c'*64}"), gist(created="1969-12-31T23:50:00Z")):
+            fetch.return_value = bad
+            with self.assertRaises(ValueError):
+                server.check_owner(args)
+        with self.db:
+            server.join(self.db, args)
+        with self.assertRaisesRegex(ValueError, "already enrolled"), self.db:
+            server.join(self.db, dict(args, digest="c"*64))
+        self.assertEqual(server.credential(self.db, "TEST"), "a"*64)
+        with patch.object(server, "GITHUB", ""), self.assertRaisesRegex(ValueError, "not configured"):
+            server.check_owner(args)
+
+    def test_remove_includes_legacy_computers(self):
+        (server.KEYS / "TEST.sha256").write_text("d"*64)
+        (server.KEYS / "DESK.sha256").write_text("e"*64)
+        for issuer, target in (("TEST", "DESK"), ("DESK", "DESK")):
+            with self.assertRaises(ValueError), self.db:
+                server.operate(self.db, issuer, "remove", {"machine": target})
+        with self.db:
+            server.operate(self.db, "DESK", "remove", {"machine": "TEST"})
+        self.assertIsNone(server.credential(self.db, "TEST"))
+        self.assertEqual([c["machine"] for c in server.computers(self.db)], ["DESK"])
+        with self.db:
+            server.join(self.db, dict(machine="TEST", digest="a"*64))
+        self.assertEqual(server.credential(self.db, "TEST"), "a"*64)
+
 
 class Messages(unittest.TestCase):
     def setUp(self):
@@ -75,7 +109,7 @@ class Messages(unittest.TestCase):
         self.addCleanup(self.db.close)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(server.SCHEMA)
-        self.db.execute("INSERT INTO devices VALUES('TEST','x')")
+        self.db.execute("INSERT INTO devices(machine,digest) VALUES('TEST','x')")
         self.db.commit()
 
     def call(self, op, machine="TEST", session="s", **args):
@@ -133,7 +167,7 @@ class Messages(unittest.TestCase):
         self.assertEqual(self.call("inbox")["requests"], [])
 
     def test_conversation_closes_only_when_both_agree(self):
-        self.db.execute("INSERT INTO devices VALUES('DESK','x')")
+        self.db.execute("INSERT INTO devices(machine,digest) VALUES('DESK','x')")
         self.db.commit()
         talk = lambda machine, action, **args: self.call("conversation", machine, action=action, **args)
         cid = talk("DESK", "open", to="TEST/s", topic="Hair")["id"]
@@ -154,7 +188,7 @@ class Messages(unittest.TestCase):
         self.assertEqual(self.call("inbox")["conversations"], [])
 
     def test_conversation_time_limit(self):
-        self.db.execute("INSERT INTO devices VALUES('DESK','x')")
+        self.db.execute("INSERT INTO devices(machine,digest) VALUES('DESK','x')")
         self.db.commit()
         clock = self.enterContext(patch("server.time.time", return_value=1000))
         cid = self.call("conversation", action="open", to="DESK/s", topic="Hair", hours=1)["id"]
@@ -164,7 +198,7 @@ class Messages(unittest.TestCase):
             self.call("conversation", "DESK", action="accept", id=cid)
 
     def test_conversation_ends_when_quiet(self):
-        self.db.execute("INSERT INTO devices VALUES('DESK','x')")
+        self.db.execute("INSERT INTO devices(machine,digest) VALUES('DESK','x')")
         self.db.commit()
         clock = self.enterContext(patch("server.time.time", return_value=0))
         talk = lambda machine, action, **args: self.call("conversation", machine, action=action, **args)

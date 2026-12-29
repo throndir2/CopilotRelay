@@ -18,7 +18,9 @@ import server
 def bundle(ip, cert_path, output):
     cert = ssl.DER_cert_to_PEM_cert(ssl.PEM_cert_to_DER_cert(cert_path.read_text("ascii")))
     source = Path(__file__).with_name("connector.py").read_text("utf8")
-    for key, value in (("HOST", str(ip)), ("CERT", cert)):
+    folder = Path(__file__).with_name("skills") / "copilot-relay"
+    skill = {name: (folder / name).read_text("utf8") for name in ("SKILL.md", "scripts/wait_mail.py")}
+    for key, value in (("HOST", str(ip)), ("CERT", cert), ("SKILL", skill)):
         marker = key + " = None"
         if source.count(marker) != 1:
             raise ValueError("Missing installer placeholder: " + key)
@@ -34,6 +36,7 @@ def main():
     parser.add_argument("ip", type=ipaddress.IPv4Address)
     parser.add_argument("network", type=ipaddress.IPv4Network)
     parser.add_argument("admin", type=str.upper)
+    parser.add_argument("--github", help="GitHub account whose computers can join without a code")
     parser.add_argument("--bootstrap", action="store_true", help="Print a first-device code on the server console")
     args = parser.parse_args()
     if args.ip not in args.network or not any(args.network.subnet_of(ipaddress.ip_network(block))
@@ -45,8 +48,12 @@ def main():
     os.chdir(Path(__file__).resolve().parent)
     env = Path(".env")
     settings = f"RELAY_IP={args.ip}\nRELAY_NETWORK={args.network}\nRELAY_ADMIN={args.admin}\n"
-    if env.exists() and env.read_text() != settings:
+    old, _, github = env.read_text().partition("RELAY_GITHUB=") if env.exists() else (settings, "", "")
+    if old != settings:
         parser.error("Existing .env differs. Check the configured instance.")
+    github = github.strip() if args.github is None else args.github
+    if not re.fullmatch("[a-zA-Z0-9-]{0,39}", github):
+        parser.error("Invalid GitHub account name")
     keys = Path("keys")
     keys.mkdir(exist_ok=True)
     Path("data").mkdir(exist_ok=True)
@@ -56,8 +63,7 @@ def main():
                         "-days", "365", "-subj", "/CN=Copilot Relay", "-addext",
                         f"subjectAltName=IP:{args.ip}", "-keyout", str(key), "-out", str(cert)], check=True)
     ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(cert, key)
-    if not env.exists():
-        env.write_text(settings)
+    env.write_text(settings + f"RELAY_GITHUB={github}\n")
     bundle(args.ip, cert, Path("Install-CopilotRelay.py"))
     if args.bootstrap:
         if not sys.stdout.isatty():

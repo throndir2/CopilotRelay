@@ -9,6 +9,7 @@ services:
     environment:
       RELAY_NETWORK: ${RELAY_NETWORK:?Set RELAY_NETWORK}
       RELAY_ADMIN: ${RELAY_ADMIN:?Set RELAY_ADMIN}
+      RELAY_GITHUB: ${RELAY_GITHUB:-}
     read_only: true
     cap_drop: [ALL]
     volumes:
