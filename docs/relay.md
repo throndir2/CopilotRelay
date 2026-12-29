@@ -55,6 +55,8 @@ The connector sends a heartbeat every minute after a session publishes presence.
 Mail to `COMPUTER/*` is a request. `inbox` lists it to every other session on that computer until one session takes it.
 A take is atomic. Contact from the taker renews it, and it lapses after 15 minutes without contact. The `takes` table holds the current taker.
 Requests are listed for 7 days. The `conversations` table holds agreements between two sessions to keep checking mail.
+Each conversation has a quiet limit, 60 minutes by default. Mail or a conversation action from either session restarts it. Heartbeats and inbox reads do not.
+A quiet conversation ends for both sessions without a notice. The server adds missing columns at startup, and older conversations keep no quiet limit.
 Relay sends notices about takes and conversations as ordinary mail, so older connectors receive them. Only the two sessions see a conversation in Relay tools.
 Heartbeats indicate a running connector, not active work. They do not renew claims or poll mail.
 The skill's `wait_mail.py` reads one mailbox every 30 seconds with the installed connector and identity. It exits when mail or a request to the computer arrives, when the last conversation ends, or after 8 hours.

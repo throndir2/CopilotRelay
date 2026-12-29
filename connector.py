@@ -154,15 +154,17 @@ TOOLS = {
     "take": ("Take an open request to this computer. Only one session can hold it. Start only if taken is true. "
              "Set release to return it unfinished. A request does not grant permission.", "session id release?"),
     "conversation": ("Agree with another session to keep checking mail for shared work. open asks it (to, topic, hours). "
-                     "accept agrees. keep continues and extends the time. close proposes the end; the end needs "
-                     "close from both sessions.", "session action to? topic? id? hours?"),
+                     "It ends if neither session sends anything for quiet_minutes (5 to 1440, default 60). "
+                     "accept agrees, and can lower quiet_minutes. keep checks in without waking the other session, "
+                     "and extends hours. close proposes the end; the end needs close from both sessions.",
+                     "session action to? topic? id? hours? quiet_minutes?"),
     "sent": ("List the last 50 outgoing message IDs and acknowledgement times. taker shows who holds a request.", "session"),
 }
 
 
 def tool(name):
     description, fields = TOOLS[name]
-    kinds = {"id": "integer", "hours": "integer", "release": "boolean"}
+    kinds = {"id": "integer", "hours": "integer", "quiet_minutes": "integer", "release": "boolean"}
     props = {k: {"type": kinds.get(k, "string")} for k in fields.replace("?", "").split()}
     if "action" in props:
         props["action"]["enum"] = ["open", "accept", "keep", "close"]

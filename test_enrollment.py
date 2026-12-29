@@ -163,6 +163,39 @@ class Messages(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "expired"):
             self.call("conversation", "DESK", action="accept", id=cid)
 
+    def test_conversation_ends_when_quiet(self):
+        self.db.execute("INSERT INTO devices VALUES('DESK','x')")
+        self.db.commit()
+        clock = self.enterContext(patch("server.time.time", return_value=0))
+        talk = lambda machine, action, **args: self.call("conversation", machine, action=action, **args)
+        cid = talk("DESK", "open", to="TEST/s", topic="Hair", quiet_minutes=120)["id"]
+        self.assertIn("120 minutes", self.call("inbox")["messages"][0]["body"])
+        self.assertEqual(talk("TEST", "accept", id=cid, quiet_minutes=30)["quiet_minutes"], 30)
+        self.assertIn("30 minutes", self.call("inbox", "DESK")["messages"][0]["body"])
+        clock.return_value = 1700
+        self.send("Progress")
+        clock.return_value = 3400
+        talk("DESK", "keep", id=cid)
+        clock.return_value = 5100
+        inbox = self.call("inbox")
+        self.assertEqual([m["body"] for m in inbox["messages"] if m["sent"] == 3400], [])
+        self.assertEqual(inbox["conversations"][0]["ends_without_contact"], 5200)
+        clock.return_value = 5200
+        self.assertEqual(self.call("inbox")["conversations"], [])
+        with self.assertRaisesRegex(ValueError, "quiet"):
+            talk("DESK", "keep", id=cid)
+        self.assertNotEqual(talk("DESK", "open", to="TEST/s", topic="Hair")["id"], cid)
+
+    def test_upgrade_keeps_older_conversations(self):
+        self.db.executescript("""DROP TABLE conversations; CREATE TABLE conversations(
+            id INTEGER PRIMARY KEY, opener TEXT, partner TEXT, topic TEXT, state TEXT, turn TEXT, expires INTEGER);
+            INSERT INTO conversations VALUES(2,'TEST/s','DESK/s','Old','requested','DESK/s',9999999999);""")
+        server.prepare(self.db)
+        server.prepare(self.db)
+        self.db.commit()
+        self.assertEqual(self.call("conversation", "DESK", action="accept", id=2)["state"], "open")
+        self.assertIsNone(self.call("inbox")["conversations"][0]["quiet_minutes"])
+
 
 class Waiting(unittest.TestCase):
     def setUp(self):

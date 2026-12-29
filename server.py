@@ -25,6 +25,7 @@ REQUEST_LIMIT = 262144  # Fits a full body when JSON escapes each character as a
 TAKE_SECONDS = 900  # A taker without contact for this time loses the request.
 REQUEST_DAYS = 7
 PREVIEW = 500
+QUIET_MINUTES = 60
 ID = r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS invitations(machine TEXT PRIMARY KEY, digest TEXT, expires INTEGER);
@@ -39,9 +40,18 @@ CREATE TABLE IF NOT EXISTS mail(
  UNIQUE(sender,nonce));
 CREATE TABLE IF NOT EXISTS takes(mail INTEGER PRIMARY KEY, taker TEXT, seen INTEGER);
 CREATE TABLE IF NOT EXISTS conversations(
- id INTEGER PRIMARY KEY, opener TEXT, partner TEXT, topic TEXT, state TEXT, turn TEXT, expires INTEGER);
+ id INTEGER PRIMARY KEY, opener TEXT, partner TEXT, topic TEXT, state TEXT, turn TEXT, expires INTEGER,
+ quiet INTEGER DEFAULT 0, last INTEGER DEFAULT 0);
 CREATE INDEX IF NOT EXISTS pending ON mail(recipient,ack,leased);
 """
+
+
+def prepare(db):
+    db.executescript(SCHEMA)
+    # Conversations from before the quiet limit keep quiet=0, which means no limit.
+    columns = {row[1] for row in db.execute("PRAGMA table_info(conversations)")}
+    for name in {"quiet", "last"} - columns:
+        db.execute(f"ALTER TABLE conversations ADD COLUMN {name} INTEGER DEFAULT 0")
 
 
 def field(args, key, pattern=ID, default=None):
@@ -133,15 +143,20 @@ def take(db, me, args, now):
             "previous_taker": None if mine else row["taker"]}
 
 
+def ends(row):
+    """A conversation ends at its time limit, or earlier when neither session sends anything for the quiet limit."""
+    return min(row["expires"], row["last"] + row["quiet"]*60) if row["quiet"] else row["expires"]
+
+
 def conversations(db, me, now):
-    rows = db.execute("""SELECT * FROM conversations WHERE ? IN (opener,partner) AND state!='closed'
-                         AND expires>? ORDER BY id""", (me, now))
-    return [view(r, me) for r in rows]
+    rows = db.execute("SELECT * FROM conversations WHERE ? IN (opener,partner) AND state!='closed' ORDER BY id", (me,))
+    return [view(r, me) for r in rows if ends(r) > now]
 
 
 def view(row, me):
     return {"id": row["id"], "with": row["partner"] if row["opener"] == me else row["opener"], "topic": row["topic"],
-            "state": row["state"], "your_answer_needed": row["turn"] == me, "expires": row["expires"]}
+            "state": row["state"], "your_answer_needed": row["turn"] == me, "expires": row["expires"],
+            "quiet_minutes": row["quiet"] or None, "ends_without_contact": ends(row)}
 
 
 def converse(db, me, args, now):
@@ -153,14 +168,16 @@ def converse(db, me, args, now):
         expires = now + number(args, "hours", 1, 24, 8)*3600
         if to == me or not credential(db, to.split("/")[0]):
             raise ValueError("Unknown destination session")
-        row = db.execute("""SELECT * FROM conversations WHERE topic=? AND state!='closed' AND expires>?
-                            AND ((opener=? AND partner=?) OR (opener=? AND partner=?))""",
-                         (topic, now, me, to, to, me)).fetchone()
-        if row:
-            return view(row, me)
-        cid = db.execute("INSERT INTO conversations(opener,partner,topic,state,turn,expires) VALUES(?,?,?,?,?,?)",
-                         (me, to, topic, "requested", to, expires)).lastrowid
-        notice = "Please keep checking your inbox for this work. Accept the conversation, or close it to decline."
+        quiet = number(args, "quiet_minutes", 5, 1440, QUIET_MINUTES)
+        for row in conversations(db, me, now):
+            if (row["with"], row["topic"]) == (to, topic):
+                return row
+        cid = db.execute("""INSERT INTO conversations(opener,partner,topic,state,turn,expires,quiet,last)
+                            VALUES(?,?,?,?,?,?,?,?)""",
+                         (me, to, topic, "requested", to, expires, quiet, now)).lastrowid
+        notice = (f"Please keep checking your inbox for this work. Terms: it ends if neither of us sends anything for "
+                  f"{quiet} minutes, and after {(expires-now)//3600} hours at the latest. Accept the terms, accept with "
+                  "a lower quiet_minutes, or close to decline.")
     else:
         cid = number(args, "id", 1, 2**63-1)
         row = db.execute("SELECT * FROM conversations WHERE id=? AND ? IN (opener,partner)", (cid, me)).fetchone()
@@ -170,21 +187,25 @@ def converse(db, me, args, now):
             if action == "close":
                 return view(row, me)
             raise ValueError("Conversation is closed")
-        if row["expires"] <= now:
-            raise ValueError("Conversation expired. Open another one if the work continues")
+        if ends(row) <= now:
+            raise ValueError("Conversation expired or went quiet. Open another one if the work continues")
         to, topic = view(row, me)["with"], row["topic"]
-        state, turn, expires = row["state"], row["turn"], row["expires"]
+        state, turn, expires, quiet = row["state"], row["turn"], row["expires"], row["quiet"]
         if action == "accept":
             if state != "requested":
                 return view(row, me)
             if turn != me:
                 raise ValueError("The other session must accept")
-            state, turn, notice = "open", None, "Accepted. I keep checking my inbox until we agree to close."
+            if "quiet_minutes" in args:
+                quiet = min(quiet or 1440, number(args, "quiet_minutes", 5, 1440))
+            state, turn, notice = "open", None, "Accepted. I keep checking my inbox until we agree to close"
+            notice += f", or until neither of us sends anything for {quiet} minutes." if quiet else "."
         elif action == "keep":
             if state == "requested":
                 raise ValueError("Accept the conversation first" if turn == me else "The other session must accept")
+            # A check-in in an open conversation sends no mail, because mail would wake the other session.
+            notice = "The work is not finished. Please keep checking your inbox." if state == "closing" else None
             state, turn, expires = "open", None, max(expires, now + number(args, "hours", 1, 24, 8)*3600)
-            notice = "The work is not finished. Please keep checking your inbox."
         else:
             if state == "closing" and turn != me:
                 return view(row, me)
@@ -198,8 +219,10 @@ def converse(db, me, args, now):
             else:
                 notice = "Closed. You can stop checking your inbox for this work."
                 state, turn = "closed", None
-        db.execute("UPDATE conversations SET state=?, turn=?, expires=? WHERE id=?", (state, turn, expires, cid))
-    notify(db, me, to, "conversation", f"Conversation {cid} ({topic}): {notice}", now)
+        db.execute("UPDATE conversations SET state=?, turn=?, expires=?, quiet=?, last=? WHERE id=?",
+                   (state, turn, expires, quiet, now, cid))
+    if notice:
+        notify(db, me, to, "conversation", f"Conversation {cid} ({topic}): {notice}", now)
     return view(db.execute("SELECT * FROM conversations WHERE id=?", (cid,)).fetchone(), me)
 
 
@@ -273,6 +296,10 @@ def operate(db, machine, op, args):
         row = run("SELECT * FROM mail WHERE sender=? AND nonce=?", (me, nonce)).fetchone()
         if (row["recipient"], row["body"], row["artifact"]) != (to, body, artifact):
             raise ValueError("Nonce already used for different content")
+        if row["sent"] == now:
+            for talk in conversations(db, me, now):
+                if talk["with"] == to:
+                    run("UPDATE conversations SET last=? WHERE id=?", (now, talk["id"]))
         return {"id": row["id"], "ack": row["ack"]}
     if op == "inbox":
         rows, size = [], 0
@@ -463,7 +490,8 @@ class Server(ThreadingHTTPServer):
 
 if __name__ == "__main__":
     with closing(sqlite3.connect(DB)) as db:
-        db.executescript(SCHEMA)
+        prepare(db)
+        db.commit()
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(KEYS / "cert.pem", KEYS / "key.pem")
     Server(("0.0.0.0", 8443), Handler).serve_forever()

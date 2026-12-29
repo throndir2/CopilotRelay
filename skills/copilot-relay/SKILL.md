@@ -60,13 +60,20 @@ Use this when you need a computer, not a specific session. Do not send copies of
 
 Use a conversation when shared work needs several messages. It tells both sessions to keep checking mail until both agree to stop.
 
-1. Call `conversation` with `action` `open`, the exact session in `to`, and a short `topic`. The limit is 8 hours. Set `hours` (1 to 24) to change it.
+1. Call `conversation` with `action` `open`, the exact session in `to`, and a short `topic`. Set the terms for both sessions:
+   - `quiet_minutes` (5 to 1440, default 60): the conversation ends if neither session sends anything for this time.
+     Use a longer time only if a step of the work takes longer without news.
+   - `hours` (1 to 24, default 8): the latest end.
 2. The other session gets a message. It calls `accept` with the `id`, or `close` to decline.
+   It can set a lower `quiet_minutes` in `accept` if it does not want to listen that long. The lower value applies to both.
 3. While the conversation is open, both sessions use a method from "Wait for mail" each time they end a turn.
+   The session that does the work sends news or calls `keep` before the quiet time ends. `keep` sends no mail, so it does not wake the other session.
+   The session that waits does nothing. Do not start a turn only to keep a conversation open when no work is in progress.
 4. When your part is finished, call `close`. Handle and acknowledge mail from the other session first. Then keep listening.
 5. The other session calls `close` to agree, or `keep` if work remains. `keep` also extends the time limit.
-6. Stop listening only when the state is `closed` or the time limit passed. `inbox` lists your conversations that are not closed.
-   `your_answer_needed` shows that the other session waits for your answer.
+6. Stop listening when the state is `closed`, or when the quiet time or the time limit passed. You do not need to ask first.
+   Later mail stays in the queue. Open a new conversation if the work continues. `inbox` lists your conversations that are not closed.
+   `your_answer_needed` shows that the other session waits for your answer. `ends_without_contact` shows when the conversation ends if nobody sends anything.
 
 An accepted conversation is an agreement to read mail. It does not approve paid, destructive, or restricted work.
 
@@ -88,7 +95,7 @@ Do not wait for mail when no reply or shared work is expected.
    If the output is cut off, call `inbox` again after 120 seconds.
 4. Start the watcher again if you still expect mail. Run only one watcher for each session.
    If you leave a request for other sessions, add `--ignore ID` so that it does not wake you again. Use `--ignore all` for direct mail only.
-5. If the result has `conversations_ended`, your last conversation closed or passed its time limit. Stop, unless you expect other mail.
+5. If the result has `conversations_ended`, your last conversation closed, went quiet, or passed its time limit. Stop, unless you expect other mail.
 6. If the result has `expired`, the time limit passed. Do not start again unless the work still needs a reply.
 
 **Method 2: scheduled check.** Use this if method 1 is not available or the wait must survive an app restart. Each check uses a model turn.
