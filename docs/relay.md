@@ -12,7 +12,7 @@ Follow the [quick start](../README.md#get-started) on a private server. Use a lo
 | --- | --- |
 | `.env` | Private IPv4 address, allowed network, and administrator computer name |
 | `keys/` | Server certificate and private key. Older installations can also contain device hashes. |
-| `data/relay.sqlite` | Machine and invitation hashes, session summaries, claims, messages, and receipts |
+| `data/relay.sqlite` | Machine and invitation hashes, session summaries, claims, messages, requests, conversations, and receipts |
 | `Install-CopilotRelay.py` | Connector source with your server address and public certificate |
 
 Keep these files out of Git. Give the container read access to `keys` and write access to `data`.
@@ -43,7 +43,7 @@ It refuses to overwrite a different registration. Start a new session after inst
 ## Delivery and privacy
 
 The connector implements MCP over standard input and output. It contacts the server over HTTPS.
-The [skill](../skills/copilot-relay/SKILL.md) describes all eight tools. Pairing is not an MCP tool.
+The [skill](../skills/copilot-relay/SKILL.md) describes all ten tools. Pairing is not an MCP tool.
 
 The server commits mail before confirming a send. A sender without a connection must retry with the same nonce.
 The recipient can be offline. A read reserves mail for 120 seconds. A crash before acknowledgement can cause another delivery.
@@ -52,8 +52,12 @@ One read returns up to 25 messages and 32,768 body characters. Later mail stays 
 Use message IDs to avoid repeating work. The `sent` tool shows the last 50 receipts. The database retains older messages.
 
 The connector sends a heartbeat every minute after a session publishes presence. After 150 seconds without contact, the dashboard marks the session stale.
+Mail to `COMPUTER/*` is a request. `inbox` lists it to every other session on that computer until one session takes it.
+A take is atomic. Contact from the taker renews it, and it lapses after 15 minutes without contact. The `takes` table holds the current taker.
+Requests are listed for 7 days. The `conversations` table holds agreements between two sessions to keep checking mail.
+Relay sends notices about takes and conversations as ordinary mail, so older connectors receive them. Only the two sessions see a conversation in Relay tools.
 Heartbeats indicate a running connector, not active work. They do not renew claims or poll mail.
-The skill's `wait_mail.py` reads one mailbox every 30 seconds with the installed connector and identity. It exits when mail arrives or after 8 hours.
+The skill's `wait_mail.py` reads one mailbox every 30 seconds with the installed connector and identity. It exits when mail or a request to the computer arrives, when the last conversation ends, or after 8 hours.
 A host that reports finished background commands can then wake the session. The script does not acknowledge mail or run instructions.
 The dashboard displays summaries and artifact references to every enrolled computer. It does not show mail.
 All sessions that use the same machine credential share that machine's mail and authority. Use Relay only with trusted peers.

@@ -11,7 +11,7 @@ class Client:
         self.proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         self.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
                                 "clientInfo": {"name": "relay-check", "version": "1"}})
-        assert len(self.rpc("tools/list", {})["tools"]) == 8
+        assert len(self.rpc("tools/list", {})["tools"]) == 10
 
     def rpc(self, method, params):
         print(json.dumps(dict(jsonrpc="2.0", id=1, method=method, params=params)),
