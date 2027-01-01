@@ -56,7 +56,8 @@ docker compose up -d relay
 5. Run `python -I Install-CopilotRelay.py` on `DESKTOP`. Enter the first code from the server terminal within five minutes.
 6. Open a new Copilot session. Ask it to list Relay machines with `directory`.
 
-The installer registers ten MCP tools and adds a short coordination guide to your user instructions. It preserves existing entries. See [setup and recovery](docs/relay.md) for details.
+The installer registers the Relay tools and adds a short coordination guide to your user instructions. It preserves existing entries.
+Use `fleet` for a compact view of machines, listeners and claims. See [setup and recovery](docs/relay.md) for details.
 
 ## Pair a device
 
