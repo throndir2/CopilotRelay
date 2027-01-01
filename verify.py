@@ -9,9 +9,10 @@ import connector
 class Client:
     def __init__(self, command):
         self.proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-        self.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
-                                "clientInfo": {"name": "relay-check", "version": "1"}})
-        assert len(self.rpc("tools/list", {})["tools"]) == 10
+        info = self.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                       "clientInfo": {"name": "relay-check", "version": "1"}})
+        assert info["serverInfo"]["version"] == connector.VERSION
+        assert {t["name"] for t in self.rpc("tools/list", {})["tools"]} == set(connector.TOOLS)
 
     def rpc(self, method, params):
         print(json.dumps(dict(jsonrpc="2.0", id=1, method=method, params=params)),
@@ -33,16 +34,16 @@ def verify():
     config = json.loads((connector.HOME / "mcp-config.json").read_bytes())["mcpServers"]["copilot-relay"]
     local = [config["command"], *config["args"]]
     remote = ["ssh", "-o", "BatchMode=yes", sys.argv[1], "python3 -I ~/.copilot/tools/copilot-relay/connector.py mcp"]
-    first = json.loads(connector.PROFILE.read_bytes())["machine"]
     second = sys.argv[2].upper()
-    assert first != second
     session = "check-" + uuid.uuid4().hex[:10]
-    resource = first + "/" + session
     a = Client(local)
     b = None
     try:
-        state = a.call("directory")
-        assert {first, second} <= set(state["machines"])
+        state = a.call("fleet")
+        first = state["machine"]
+        assert first != second and state["server"] == connector.VERSION
+        assert {first, second} <= {m["machine"] for m in state["machines"] if m["update"] == "current"}
+        resource = first + "/" + session
         a.call("presence", session=session, status="active", summary="Relay delivery check")
         assert a.call("claim", session=session, resource=resource)["acquired"]
         msg = dict(session=session, to=second+"/"+session, nonce="one", body="Delivery check", artifact="check.txt")
@@ -63,18 +64,19 @@ def verify():
         assert not b.call("inbox", session=session)["messages"]
         b.call("ack", session=session, id=sent["id"])
         assert a.call("sent", session=session)["messages"][0]["ack"]
-        b.call("send", session=session, to=first+"/"+session, nonce="reply", body="Received")
+        b.call("send", session=session, to=first+"/"+session, nonce="reply", body="Received", reply_to=sent["id"])
         b.close()
         b = Client(remote)
         assert not b.call("inbox", session=session)["messages"]
         reply, = a.call("inbox", session=session)["messages"]
         assert reply["body"] == "Received"
-        a.call("ack", session=session, id=reply["id"])
+        assert a.call("sent", session=session, nonce="one")["messages"][0]["replies"] == [reply["id"]]
+        assert a.call("batch_ack", session=session, ids=[reply["id"]])["outcomes"] == [{"acknowledged": reply["id"]}]
         assert b.call("sent", session=session)["messages"][0]["ack"]
         page = subprocess.check_output([*local[:-1], "check-dashboard"])
         assert all((m+"/"+session).encode() in page for m in (first, second))
         assert a.call("release", session=session, resource=resource)["released"]
-        print("PASS: offline, replay, recipient ACK, reconnect, claims, artifact, dashboard")
+        print("PASS:", first, second, connector.VERSION, "offline, replay, ACK, reply, reconnect, claims, artifact, dashboard")
     finally:
         for client in (a, b):
             if client and client.proc.poll() is None:

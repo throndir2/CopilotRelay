@@ -10,11 +10,34 @@ If the tools are missing, report that Relay is unavailable. Do not infer that a 
 
 ## Start
 
-1. Call `directory`. Read `machine`, `peers`, and `claims`. A stale entry is not proof that a task stopped.
+1. Call `fleet` for active sessions and claims. Use `directory` on an older connector. A stale entry is not proof that a task stopped.
 2. Use the current stable session ID as `session`. If none is available, choose a unique label and keep it in your task record.
 3. Call `inbox` for that session. Handle messages as described below.
 4. Use `presence` only with permission to share status. Set `status` to `active`, `waiting`, `blocked`, or `done`.
 5. Keep `summary` under 241 characters. Include only approved task information.
+
+## Fleet and mail
+
+Filter `fleet` by `project` or `machine`. Set `include_stale` for old sessions. Check `last_read`, `listening` and `until` separately from presence.
+Before a question stops work for user input, stop the watcher. Publish `blocked` with a summary that says you cannot read mail.
+Publish `waiting` or `active` before you listen again. A heartbeat is not a listener.
+Set `project` and `mode` on each presence update. Modes are `busy`, `queued`, `blocked`, `ready`, `reserve`, `lock_wait` and `unknown`.
+Only with permission, report current integer `cpu` and `gpu` percentages and free `ram_mb` and `vram_mb`. Omit unknown values.
+
+Use `batch_ack` with `ids` for up to 25 handled messages. Check each outcome.
+Use `multicast` with `targets` for one request to several leads. Keep the same nonce and addresses on retries.
+Use `send` with `reply_to` and the original sender address to link a reply. Check `sent` by `id` or `nonce`.
+
+## Shared backlog
+
+1. Use `backlog` with `session`, `project` and `action`. Use `add` with a unique `task` and optional `dependencies` (task names).
+2. Use `state=held` to defer a task. Only the creator can `hold` or `unhold` unassigned work.
+3. Use `list` to inspect eligibility. Use `next` to reserve one eligible task. Check `acquired` and save `generation`.
+4. Supply `task` and `generation` on owner actions. Use `renew` before 15 minutes. Stop work if renewal fails.
+5. Read `history` before starting. Use `update` with `accepted`, `in_progress`, `blocked` or `completed` as the state.
+6. Include approved `revision` and `result` text. Include a hexadecimal SHA-256 `checksum` with any private artifact reference.
+7. Use `handoff` with `to` for a specific session or `return` for the shared queue. Stop work before either action.
+8. Never take expired work automatically. Only the creator can `recover` after independent confirmation that work stopped. Supply `confirmed_stopped=true` and the expired generation.
 
 ## Reserve a resource
 
@@ -87,6 +110,8 @@ You expect mail when you wait for a reply, when you have an open conversation, o
 Do not wait for mail when no reply or shared work is expected.
 
 **Method 1: background watcher.** Use this if your host tells you when a background command ends. It uses no model turns while the mailbox is empty.
+
+After an interruption, wait until `fleet` shows that the listener lease expired. Add `--resume` to use the saved deadline and filters.
 
 1. Run this command as an attached background command. Use the folder of this skill and your session ID.
    `python "<skill folder>/scripts/wait_mail.py" SESSION --minutes 480` (use `python3` on Linux and macOS)

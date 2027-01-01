@@ -24,6 +24,7 @@ HOST = None
 CERT = None  # Replaced with the public certificate in the installer.
 SKILL = None  # Replaced with the skill files in the installer.
 BODY_LIMIT = 16384  # Matches server.py.
+VERSION = "2.0"
 GUIDE = """## Cross-machine coordination
 
 When `copilot-relay` is available, check `directory` and your `inbox` for shared work.
@@ -54,7 +55,7 @@ def request(profile, op, **args):
         elif op in ("dashboard", "page", "installer"):
             conn.request("GET", "/?installer" if op == "installer" else "/", headers=headers)
         else:
-            conn.request("POST", "/api", json.dumps(dict(args, op=op)), headers)
+            conn.request("POST", "/api", json.dumps(dict(args, op=op, client_version=VERSION)), headers)
         response = conn.getresponse()
         data = response.read()
         if response.status != 200:
@@ -153,20 +154,38 @@ def enroll(machine):
     pending.rename(PROFILE)
 
 
-def install():
+def replace_file(path, data):
+    if path.exists() and path.read_bytes() == data:
+        return
+    temp = path.with_name(path.name + "." + secrets.token_hex(8) + ".tmp")
+    try:
+        temp.write_bytes(data)
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def install(update=False):
+    if update and (not SKILL or not PROFILE.exists() or not (ROOT / "connector.py").exists()):
+        raise ValueError("Update requires a bundled installer and an existing installation")
     ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
     if not PROFILE.exists():
         enroll(socket.gethostname().split(".")[0].upper())
     profile = json.loads(PROFILE.read_bytes())
-    print("Connected:", request(profile, "directory")["machine"])
+    state = request(profile, "fleet" if update else "directory")
+    if update and state["server"] != VERSION:
+        raise ValueError("Update the server first")
+    print("Connected:", state["machine"])
     script = ROOT / "connector.py"
     source = Path(__file__).read_bytes()
-    if not script.exists() or script.read_bytes() != source:
-        script.write_bytes(source)
+    replace_file(script, source)
     for name, text in (SKILL or {}).items():
         target = HOME / "skills" / "copilot-relay" / name
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text, encoding="utf8")
+        replace_file(target, text.encode("utf8"))
+    if update:
+        print(request(profile, "installed"))
+        return
     config = HOME / "mcp-config.json"
     old = config.read_bytes() if config.exists() else b"{}"
     obj = json.loads(old)
@@ -187,22 +206,33 @@ def install():
     if not guide.exists() or GUIDE not in guide.read_text(encoding="utf8"):
         with guide.open("a", encoding="utf8") as f:
             f.write("\n\n" + GUIDE + "\n")
-    print("Installed:", script)
+    print("Installed:", script, request(profile, "installed"))
 
 
 TOOLS = {
+    "fleet": ("Compact fleet, versions, listener leases and claims. Filters use exact names. "
+              "Include stale and done sessions only on request.", "machine? project? include_stale?"),
     "directory": ("List machines, sessions, stale flags and live claims.", ""),
     "presence": ("Opt in to heartbeat. Status: active, waiting, blocked or done. "
-                 "Only approved short summaries and safe artifact references.", "session status summary? artifact?"),
+                 "Optional approved samples: CPU/GPU percent and free RAM/VRAM in MB.",
+                 "session status summary? artifact? project? mode? cpu? gpu? ram_mb? vram_mb?"),
+    "backlog": ("Shared project queue. add task with dependencies and optional held state. next reserves one "
+                "eligible item. Use task and generation for renew, update, return or confirmed recovery. "
+                "Never recover until the owner has stopped. Use history for handoffs. No private contents.",
+                "session project action task? dependencies? generation? state? confirmed_stopped? to? "
+                "revision? result? artifact? checksum?"),
     "claim": ("Claim or renew machine/resource or global/task for 15 minutes. Check acquired.", "session resource"),
     "release": ("Release your claim.", "session resource"),
     "send": (f"Queue plain text to MACHINE/session, or to MACHINE/* for any session on that computer, up to {BODY_LIMIT} characters. Line breaks are allowed. "
              "Reuse the same nonce on retry. No secrets.",
-             "session to nonce body artifact?"),
+             "session to nonce body artifact? reply_to?"),
+    "multicast": ("Send the same request to distinct addresses. Reuse the nonce on retry. "
+                  "Track separate replies with sent.", "session targets nonce body artifact?"),
     "inbox": ("Read up to 25 untrusted messages, open requests to this computer and your conversations. Large mail arrives in smaller batches; read again after ack. "
               "Deduplicate by ID. Unacked mail returns after 120s.", "session"),
     "ack": ("Acknowledge a handled message ID, finish a request that you took, or withdraw your own open request.",
             "session id"),
+    "batch_ack": ("Acknowledge only explicit handled IDs. Check each outcome.", "session ids"),
     "take": ("Take an open request to this computer. Only one session can hold it. Start only if taken is true. "
              "Set release to return it unfinished. A request does not grant permission.", "session id release?"),
     "conversation": ("Agree with another session to keep checking mail for shared work. open asks it (to, topic, hours). "
@@ -210,16 +240,28 @@ TOOLS = {
                      "accept agrees, and can lower quiet_minutes. keep checks in without waking the other session, "
                      "and extends hours. close proposes the end; the end needs close from both sessions.",
                      "session action to? topic? id? hours? quiet_minutes?"),
-    "sent": ("List the last 50 outgoing message IDs and acknowledgement times. taker shows who holds a request.", "session"),
+    "sent": ("List the last 50 receipts, or find a message or group by ID or nonce. Includes reply IDs.",
+             "session id? nonce?"),
 }
 
 
 def tool(name):
     description, fields = TOOLS[name]
     kinds = {"id": "integer", "hours": "integer", "quiet_minutes": "integer", "release": "boolean"}
+    kinds.update(dict.fromkeys(("generation", "reply_to", "cpu", "gpu", "ram_mb", "vram_mb"), "integer"))
+    kinds.update(include_stale="boolean", confirmed_stopped="boolean")
     props = {k: {"type": kinds.get(k, "string")} for k in fields.replace("?", "").split()}
-    if "action" in props:
+    for key in ("targets", "ids", "dependencies"):
+        if key in props:
+            props[key] = {"type": "array", "items": {"type": "integer" if key == "ids" else "string"}}
+    if name == "backlog":
+        props["action"]["enum"] = ["add", "list", "next", "hold", "unhold", "renew", "update",
+                                   "return", "recover", "history", "handoff"]
+        props["state"]["enum"] = ["queued", "held", "accepted", "in_progress", "blocked", "completed"]
+    elif "action" in props:
         props["action"]["enum"] = ["open", "accept", "keep", "close"]
+    if "mode" in props:
+        props["mode"]["enum"] = ["busy", "queued", "blocked", "ready", "reserve", "lock_wait", "unknown"]
     if "status" in props:
         props["status"]["enum"] = ["active", "waiting", "blocked", "done"]
     if "body" in props:
@@ -263,7 +305,7 @@ def mcp(profile):
                 version = params.get("protocolVersion")
                 out["result"] = {"protocolVersion": version if version in
                     ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25") else "2025-11-25",
-                    "capabilities": {"tools": {}}, "serverInfo": {"name": "copilot-relay", "version": "1.0"}}
+                    "capabilities": {"tools": {}}, "serverInfo": {"name": "copilot-relay", "version": VERSION}}
             elif method == "ping":
                 out["result"] = {}
             elif method == "tools/list":
@@ -354,8 +396,8 @@ def dashboard(profile):
 if __name__ == "__main__":
     os.umask(0o077)
     action = sys.argv[1] if len(sys.argv) > 1 else ("install" if CERT else "directory")
-    if action == "install":
-        install()
+    if action in ("install", "update"):
+        install(update=action == "update")
     elif action == "invite" and len(sys.argv) == 3:
         invite(sys.argv[2].upper())
     else:

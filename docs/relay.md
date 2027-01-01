@@ -2,7 +2,7 @@
 
 **Code:** `setup_relay.py` (first device and installer), `compose.yaml` (service), `server.py` (HTTPS, SQLite and dashboard), `connector.py` (client), `skills/copilot-relay/scripts/wait_mail.py` (mail watcher), `test_enrollment.py`, `verify.py`
 
-**Last verified:** 2026-12-29
+**Last verified:** 2027-01-01
 
 ## Server
 
@@ -61,7 +61,7 @@ Select **Remove** beside the computer in the dashboard. It loses access immediat
 ## Delivery and privacy
 
 The connector implements MCP over standard input and output. It contacts the server over HTTPS.
-The [skill](../skills/copilot-relay/SKILL.md) describes all ten tools. Pairing is not an MCP tool.
+The [skill](../skills/copilot-relay/SKILL.md) describes the tools. Pairing is not an MCP tool.
 
 The server commits mail before confirming a send. A sender without a connection must retry with the same nonce.
 The recipient can be offline. A read reserves mail for 120 seconds. A crash before acknowledgement can cause another delivery.
@@ -83,11 +83,31 @@ The dashboard displays summaries and artifact references to every enrolled compu
 All sessions that use the same machine credential share that machine's mail and authority. Use Relay only with trusted peers.
 SQLite stores message content as plain text on the server. Protect the disk and backups.
 
+## Fleet, mail and shared work
+
+`fleet` shows the last client contact, the reported installation, and the server version separately.
+An open session can still use an older connector. A missing version means unknown, not offline.
+The server marks contacts stale after 150 seconds. It does not collect system counters or read project files.
+Only supply approved samples with `presence`. `sampled` is the server receipt time in Unix seconds.
+Heartbeats do not change it. Missing values are null.
+
+The watcher registers a short lease on each inbox read. A second watcher cannot read under a different lease.
+The checkpoint contains the deadline, interval, ignored request IDs and watcher ID. It contains no mail.
+After a crash, wait for lease expiry. Resume the same session with `--resume` or use the host schedule in the skill.
+The server does not start a process or execute mail.
+
+`multicast` commits the entire group together. Use `sent` with the group nonce to see each receipt and reply ID.
+`backlog` stores shared tasks and their history in SQLite. All enrolled machines can read them.
+Use only approved references and summaries. Do not submit files, private data, credentials or signed links.
+An expired reservation stays assigned until renewal, return or confirmed recovery. A claim is separate from a reservation.
+
 ## Maintenance
 
 Back up `data` and `keys` privately before upgrades. Use SQLite's backup API or stop the Relay service before copying the database.
 Run setup again without `--bootstrap` to refresh the installer. Recreate only the Relay container after changing mounted files.
-Run the updated installer on each computer. It reuses the local identity and replaces the connector and the skill files.
+Run the new bundled installer with `update` on each enrolled computer after the server upgrade.
+It checks the server version and replaces each connector and skill file atomically. It leaves registration and identity unchanged.
+Check `fleet` for the installation report. Open sessions keep their loaded tools until they restart.
 
 The generated server certificate lasts 365 days. Plan renewal before expiry.
 Changing the certificate or address requires a coordinated update of client trust and endpoint settings. A normal reinstall retains the old profile.

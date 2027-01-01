@@ -32,7 +32,22 @@ REQUEST_DAYS = 7
 PREVIEW = 500
 QUIET_MINUTES = 60
 ID = r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}"
+VERSION = "2.0"
+FEATURES = ["fleet", "watch", "batch_ack", "multicast", "backlog", "handoff"]
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS clients(machine TEXT PRIMARY KEY, version TEXT, seen INTEGER);
+CREATE TABLE IF NOT EXISTS installations(machine TEXT PRIMARY KEY, installed TEXT, updated INTEGER);
+CREATE TABLE IF NOT EXISTS samples(machine TEXT PRIMARY KEY, sampled INTEGER, cpu INTEGER,
+ gpu INTEGER, ram_mb INTEGER, vram_mb INTEGER);
+CREATE TABLE IF NOT EXISTS activity(address TEXT PRIMARY KEY, project TEXT, mode TEXT, version TEXT);
+CREATE TABLE IF NOT EXISTS listeners(address TEXT PRIMARY KEY, last_read INTEGER, watcher TEXT, until INTEGER);
+CREATE TABLE IF NOT EXISTS replies(original INTEGER, reply INTEGER PRIMARY KEY);
+CREATE INDEX IF NOT EXISTS reply_thread ON replies(original);
+CREATE TABLE IF NOT EXISTS batches(sender TEXT, nonce TEXT, targets TEXT, PRIMARY KEY(sender,nonce));
+CREATE TABLE IF NOT EXISTS jobs(project TEXT, task TEXT, creator TEXT, dependencies TEXT,
+ state TEXT, owner TEXT, expires INTEGER, generation INTEGER, PRIMARY KEY(project,task));
+CREATE TABLE IF NOT EXISTS events(project TEXT, task TEXT, actor TEXT, at INTEGER,
+ state TEXT, revision TEXT, result TEXT, artifact TEXT, checksum TEXT, owner TEXT, generation INTEGER);
 CREATE TABLE IF NOT EXISTS invitations(machine TEXT PRIMARY KEY, digest TEXT, expires INTEGER);
 CREATE TABLE IF NOT EXISTS devices(
  machine TEXT PRIMARY KEY, digest TEXT, added INTEGER DEFAULT 0, via TEXT DEFAULT '');
@@ -284,10 +299,187 @@ def converse(db, me, args, now):
     return view(db.execute("SELECT * FROM conversations WHERE id=?", (cid,)).fetchone(), me)
 
 
+def fleet(db, machine, args, now):
+    target = field(args, "machine", ID + "|", "")
+    project = field(args, "project", ID + "|", "")
+    stale = args.get("include_stale", False)
+    if type(stale) is not bool:
+        raise ValueError("Invalid include_stale")
+    machines = []
+    for item in computers(db):
+        name = item["machine"]
+        if target and target != name:
+            continue
+        row = db.execute("""SELECT version,seen,installed,updated,sampled,cpu,gpu,ram_mb,vram_mb FROM
+            (SELECT ? AS machine) LEFT JOIN clients USING(machine) LEFT JOIN samples USING(machine)
+            LEFT JOIN installations USING(machine)""",
+                         (name,)).fetchone()
+        version = row["version"]
+        machines.append(dict(row, machine=name, stale=row["seen"] is None or now-row["seen"] >= 150,
+                             update="unknown" if not row["installed"] else
+                             "current" if row["installed"] == VERSION else "different",
+                             compatibility="unknown" if not version else "current" if version == VERSION else "different",
+                             capabilities=FEATURES if version == VERSION else None))
+    peers = []
+    for row in db.execute("""WITH visible AS (
+            SELECT address,status,seen FROM peers
+            UNION ALL SELECT address,'watching',last_read FROM listeners
+            WHERE until>? AND NOT EXISTS(SELECT 1 FROM peers WHERE peers.address=listeners.address))
+            SELECT address,status,seen,project,mode,version,last_read,until
+            FROM visible LEFT JOIN activity USING(address) LEFT JOIN listeners USING(address)
+            WHERE (?='' OR project=?) AND (?='' OR substr(address,1,instr(address,'/')-1)=?)
+            AND (? OR (seen>? AND status!='done') OR until>?) ORDER BY address""",
+            (now, project, project, target, target, stale, now-150, now)):
+        age = now-row["seen"]
+        peers.append(dict(row, age=age, stale=age >= 150, listening=(row["until"] or 0) > now))
+    claims = [dict(r) for r in db.execute("""SELECT claims.* FROM claims LEFT JOIN activity ON address=owner
+              WHERE expires>? AND (?='' OR project=?)""", (now, project, project))
+              if not target or r["owner"].startswith(target+"/")]
+    return dict(machine=machine, server=VERSION, capabilities=FEATURES, now=now,
+                machines=machines, peers=peers, claims=claims)
+
+
+def backlog(db, me, args, now):
+    run = db.execute
+    project = field(args, "project")
+    action = field(args, "action")
+    jobs = {r["task"]: dict(r, dependencies=json.loads(r["dependencies"]),
+                            expired=bool(r["owner"] and r["expires"] <= now))
+            for r in run("SELECT * FROM jobs WHERE project=? ORDER BY rowid", (project,))}
+    def eligible(job):
+        return job["state"] == "queued" and all(
+            jobs.get(d, {}).get("state") == "completed" for d in job["dependencies"])
+
+    if action == "list":
+        return {"now": now, "jobs": [dict(j, eligible=eligible(j)) for j in jobs.values()]}
+    if action == "next":
+        # An uncertain retry must not reserve a second item.
+        current = next((j for j in jobs.values() if j["owner"] == me), None)
+        if current:
+            return dict(current, acquired=not current["expired"])
+        job = next((j for j in jobs.values() if eligible(j)), None)
+        if not job:
+            return {"acquired": False}
+        task = job["task"]
+    else:
+        task = field(args, "task")
+        job = jobs.get(task)
+    key = (project, task)
+    if action == "history":
+        return {"events": [dict(r) for r in run(
+            "SELECT * FROM events WHERE project=? AND task=? ORDER BY rowid", key)]}
+    if action == "add":
+        deps = args.get("dependencies", [])
+        if not isinstance(deps, list) or len(deps) > 100 or any(
+                not isinstance(d, str) or not re.fullmatch(ID, d) or d == task for d in deps):
+            raise ValueError("Invalid dependencies")
+        if job:
+            raise ValueError("Task already exists")
+        state = field(args, "state", "queued|held", "queued")
+        run("INSERT INTO jobs VALUES(?,?,?,?,?,NULL,0,0)", (*key, me, json.dumps(deps), state))
+        owner, generation = None, 0
+    elif not job:
+        raise ValueError("Unknown task")
+    else:
+        owner, generation = job["owner"], job["generation"]
+        if action == "next":
+            owner, state, generation = me, "received", generation+1
+        elif action in ("hold", "unhold"):
+            if me != job["creator"] or job["state"] not in ("queued", "held"):
+                raise ValueError("Only the creator can hold or resume unassigned work")
+            state = "held" if action == "hold" else "queued"
+        elif action in ("renew", "return", "update", "recover", "handoff"):
+            if not owner or number(args, "generation", 1, 2**63-1) != generation:
+                raise ValueError("Obsolete reservation")
+            if action == "recover":
+                if (me != job["creator"] or not job["expired"] or args.get("confirmed_stopped") is not True
+                        or run("SELECT 1 FROM peers WHERE address=? AND seen>? AND status!='done'",
+                               (owner, now-150)).fetchone()
+                        or run("SELECT 1 FROM claims WHERE owner=? AND expires>?", (owner, now)).fetchone()):
+                    raise ValueError("Recovery requires an expired, confirmed stopped owner without live presence or claims")
+                owner, state = None, "queued"
+            elif owner != me:
+                raise ValueError("Not the owner")
+            elif action == "return":
+                owner, state = None, "queued"
+            elif action == "renew":
+                run("UPDATE jobs SET expires=? WHERE project=? AND task=?", (now+900, *key))
+                return {"expires": now+900, "generation": generation}
+            elif action == "handoff":
+                target = field(args, "to", ID + "/" + ID)
+                if job["expired"] or target == me or not credential(db, target.split("/")[0]):
+                    raise ValueError("Use a current lease and a different enrolled destination")
+                if any(j["owner"] == target for j in jobs.values()):
+                    raise ValueError("Destination already has a reservation in this project")
+                owner, state, generation = target, "received", generation+1
+                notify(db, me, target, "handoff", f"Review backlog {project}/{task}, generation {generation}. "
+                       "Check history and authorization before accepting.", now)
+            else:
+                if job["expired"]:
+                    raise ValueError("Renew before updating")
+                state = field(args, "state", "accepted|in_progress|blocked|completed")
+                if state == "completed":
+                    owner = None
+        else:
+            raise ValueError("Invalid backlog action")
+        run("UPDATE jobs SET owner=?,state=?,expires=?,generation=? WHERE project=? AND task=?",
+            (owner, state, now+900 if owner else 0, generation, *key))
+    revision = field(args, "revision", ID+"|", "")
+    result = field(args, "result", r"[^\x00-\x1f]{0,512}", "")
+    artifact = field(args, "artifact", r"[a-zA-Z0-9_.:/\\ -]{0,512}", "")
+    checksum = field(args, "checksum", "[0-9a-fA-F]{64}|" if not artifact else "[0-9a-fA-F]{64}", "")
+    run("INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        (*key, me, now, state, revision, result, artifact, checksum, owner, generation))
+    return dict(project=project, task=task, state=state, owner=owner, generation=generation,
+                expires=now+900 if owner else 0, acquired=owner == me)
+
+
+def acknowledge(db, me, mid, now):
+    if type(mid) is not int or not 0 < mid < 2**63:
+        raise ValueError("Invalid id")
+    if not db.execute("""UPDATE mail SET ack=coalesce(ack,?) WHERE id=? AND (recipient=?
+                  OR id IN (SELECT mail FROM takes WHERE taker=? AND seen>0)
+                  OR (sender=? AND recipient LIKE '%/*'
+                      AND id NOT IN (SELECT mail FROM takes WHERE seen>?)))""",
+               (now, mid, me, me, me, now-TAKE_SECONDS)).rowcount:
+        raise ValueError("Not in this mailbox")
+    return {"acknowledged": mid}
+
+
+def queue_mail(db, me, to, nonce, body, artifact, now, reply_to=None):
+    if not credential(db, to.split("/")[0]):
+        raise ValueError("Unknown destination machine")
+    if reply_to is not None and not db.execute("""SELECT 1 FROM mail LEFT JOIN takes ON takes.mail=mail.id
+            WHERE id=? AND sender=? AND (recipient=? OR (taker=? AND seen>0))""",
+            (reply_to, to, me, me)).fetchone():
+        raise ValueError("Invalid reply destination")
+    inserted = db.execute("""INSERT INTO mail(sender,recipient,nonce,body,artifact,sent)
+           VALUES(?,?,?,?,?,?) ON CONFLICT(sender,nonce) DO NOTHING""",
+           (me, to, nonce, body, artifact, now)).rowcount
+    row = db.execute("""SELECT mail.*,original FROM mail LEFT JOIN replies ON reply=id
+                        WHERE sender=? AND nonce=?""", (me, nonce)).fetchone()
+    if inserted:
+        if reply_to is not None:
+            db.execute("INSERT INTO replies VALUES(?,?)", (reply_to, row["id"]))
+        for talk in conversations(db, me, now):
+            if talk["with"] == to:
+                db.execute("UPDATE conversations SET last=? WHERE id=?", (now, talk["id"]))
+    elif (row["recipient"], row["body"], row["artifact"], row["original"]) != (to, body, artifact, reply_to):
+        raise ValueError("Nonce already used for different content")
+    return {"id": row["id"], "ack": row["ack"]}
+
+
 def operate(db, machine, op, args):
-    now = int(time.time())
     run = db.execute
     run("BEGIN IMMEDIATE")
+    now = int(time.time())
+    version = field(args, "client_version", ID+"|", "")
+    run("INSERT OR REPLACE INTO clients VALUES(?,?,?)", (machine, version or None, now))
+    if op == "fleet":
+        return fleet(db, machine, args, now)
+    if op == "installed":
+        run("INSERT OR REPLACE INTO installations VALUES(?,?,?)", (machine, field(args, "client_version"), now))
+        return {"server": VERSION, "installed": version}
     if op in ("invite", "pair"):
         if machine != ADMIN:
             raise ValueError("Only the administrator can issue invitations")
@@ -314,6 +506,10 @@ def operate(db, machine, op, args):
             run("INSERT INTO devices(machine,digest) VALUES(?,'')", (target,))
         run("DELETE FROM peers WHERE substr(address,1,?)=?", (len(target)+1, target + "/"))
         run("DELETE FROM claims WHERE substr(owner,1,?)=?", (len(target)+1, target + "/"))
+        for table in ("clients", "samples", "installations"):
+            run(f"DELETE FROM {table} WHERE machine=?", (target,))
+        for table in ("activity", "listeners"):
+            run(f"DELETE FROM {table} WHERE substr(address,1,?)=?", (len(target)+1, target + "/"))
         return {"removed": target}
     if op == "directory":
         peers = [dict(r, stale=now-r["seen"] >= 150)
@@ -326,15 +522,27 @@ def operate(db, machine, op, args):
     renewed = run("""UPDATE takes SET seen=? WHERE taker=? AND seen>0
                      AND mail IN (SELECT id FROM mail WHERE ack IS NULL)""", (now, me)).rowcount
     artifact = field(args, "artifact", r"[^\x00-\x1f]{0,512}", "")
+    if op == "backlog":
+        return backlog(db, me, args, now)
     if op == "presence":
         status = field(args, "status", "active|waiting|blocked|done")
         summary = field(args, "summary", r"[^\x00-\x1f]{0,240}", "")
+        project = field(args, "project", ID+"|", "")
+        mode = field(args, "mode", "busy|queued|blocked|ready|reserve|lock_wait|unknown", "unknown")
+        run("INSERT OR REPLACE INTO activity VALUES(?,?,?,?)", (me, project, mode, version or None))
+        metrics = {"cpu": 100, "gpu": 100, "ram_mb": 2**31, "vram_mb": 2**31}
+        if any(k in args for k in metrics):
+            values = [number(args, k, 0, limit) if k in args else None for k, limit in metrics.items()]
+            run("INSERT OR REPLACE INTO samples VALUES(?,?,?,?,?,?)", (machine, now, *values))
+        if status in ("done", "blocked"):
+            run("UPDATE listeners SET until=0 WHERE address=?", (me,))
         run("INSERT OR REPLACE INTO peers VALUES(?,?,?,?,?)",
             (me, status, summary, artifact, now))
         if status == "done":
             run("DELETE FROM claims WHERE owner=?", (me,))
         return {"address": me, "seen": now}
     if op == "heartbeat":
+        run("UPDATE activity SET version=? WHERE address=?", (version or None, me))
         if not run("UPDATE peers SET seen=? WHERE address=? AND status!='done'",
                    (now, me)).rowcount and not renewed:
             raise ValueError("No active presence")
@@ -353,26 +561,43 @@ def operate(db, machine, op, args):
         return take(db, me, args, now)
     if op == "conversation":
         return converse(db, me, args, now)
-    if op == "send":
-        to = field(args, "to", ID + r"/(?:" + ID + r"|\*)")
+    if op in ("send", "multicast"):
+        address = ID + r"/(?:" + ID + r"|\*)"
         nonce = field(args, "nonce")
         body = message_body(args)
-        if not credential(db, to.split("/")[0]):
-            raise ValueError("Unknown destination machine")
-        run("""INSERT INTO mail(sender,recipient,nonce,body,artifact,sent)
-               VALUES(?,?,?,?,?,?) ON CONFLICT(sender,nonce) DO NOTHING""",
-            (me, to, nonce, body, artifact, now))
-        row = run("SELECT * FROM mail WHERE sender=? AND nonce=?", (me, nonce)).fetchone()
-        if (row["recipient"], row["body"], row["artifact"]) != (to, body, artifact):
-            raise ValueError("Nonce already used for different content")
-        if row["sent"] == now:
-            for talk in conversations(db, me, now):
-                if talk["with"] == to:
-                    run("UPDATE conversations SET last=? WHERE id=?", (now, talk["id"]))
-        return {"id": row["id"], "ack": row["ack"]}
+        if op == "send":
+            reply = number(args, "reply_to", 1, 2**63-1) if "reply_to" in args else None
+            return queue_mail(db, me, field(args, "to", address), nonce, body, artifact, now, reply)
+        targets = args.get("targets")
+        if (not isinstance(targets, list) or not 1 <= len(targets) <= 25
+                or any(not isinstance(t, str) or not re.fullmatch(address, t) for t in targets)
+                or len(set(targets)) != len(targets)):
+            raise ValueError("Use 1 to 25 distinct addresses")
+        names = json.dumps(sorted(targets))
+        run("INSERT OR IGNORE INTO batches VALUES(?,?,?)", (me, nonce, names))
+        if run("SELECT targets FROM batches WHERE sender=? AND nonce=?", (me, nonce)).fetchone()[0] != names:
+            raise ValueError("Nonce already used for different targets")
+        return {"messages": [dict(queue_mail(db, me, to, f"group:{nonce}:{i}", body, artifact, now),
+                                  recipient=to) for i, to in enumerate(sorted(targets))]}
+    if op == "unwatch":
+        return {"stopped": bool(run("UPDATE listeners SET until=0 WHERE address=? AND watcher=?",
+                                    (me, field(args, "watcher"))).rowcount)}
     if op == "inbox":
+        if "watcher" in args:
+            watcher = field(args, "watcher")
+            until = now + number(args, "seconds", 1, 180)
+            if run("SELECT 1 FROM peers WHERE address=? AND status IN ('blocked','done')", (me,)).fetchone():
+                raise ValueError("Publish active or waiting presence before listening")
+            if not run("""INSERT INTO listeners VALUES(?,?,?,?) ON CONFLICT(address) DO UPDATE
+                      SET last_read=excluded.last_read, watcher=excluded.watcher, until=excluded.until
+                      WHERE watcher=excluded.watcher OR until<=?""", (me, now, watcher, until, now)).rowcount:
+                raise ValueError("Another watcher is listening")
+        else:
+            run("""INSERT INTO listeners VALUES(?,?,NULL,0) ON CONFLICT(address) DO UPDATE
+                   SET last_read=excluded.last_read""", (me, now))
         rows, size = [], 0
-        for row in run("""SELECT * FROM mail WHERE recipient=? AND ack IS NULL
+        for row in run("""SELECT mail.*,original AS reply_to FROM mail LEFT JOIN replies ON reply=id
+                          WHERE recipient=? AND ack IS NULL
                           AND leased<=? ORDER BY id LIMIT 25""", (me, now)).fetchall():
             size += len(row["body"])
             if rows and size > INBOX_LIMIT:
@@ -382,21 +607,27 @@ def operate(db, machine, op, args):
         return {"messages": [dict(r, leased=now+120) for r in rows],
                 "requests": open_requests(db, me, now), "conversations": conversations(db, me, now)}
     if op == "ack":
-        mid = args.get("id")
-        if type(mid) is not int or not 0 < mid < 2**63:
-            raise ValueError("Invalid id")
-        # A taker finishes its request. The sender can withdraw a request that no live session holds.
-        if not run("""UPDATE mail SET ack=coalesce(ack,?) WHERE id=? AND (recipient=?
-                      OR id IN (SELECT mail FROM takes WHERE taker=? AND seen>0)
-                      OR (sender=? AND recipient LIKE '%/*'
-                          AND id NOT IN (SELECT mail FROM takes WHERE seen>?)))""",
-                   (now, mid, me, me, me, now-TAKE_SECONDS)).rowcount:
-            raise ValueError("Not in this mailbox")
-        return {"acknowledged": mid}
+        return acknowledge(db, me, args.get("id"), now)
+    if op == "batch_ack":
+        ids = args.get("ids")
+        if not isinstance(ids, list) or not 1 <= len(ids) <= 25:
+            raise ValueError("Use 1 to 25 explicit IDs")
+        outcomes = []
+        for mid in ids:
+            try:
+                outcomes.append(acknowledge(db, me, mid, now))
+            except ValueError as exc:
+                outcomes.append({"id": mid, "error": str(exc)})
+        return {"outcomes": outcomes}
     if op == "sent":
-        return {"messages": [dict(r) for r in run(
+        mid = number(args, "id", 1, 2**63-1) if "id" in args else None
+        nonce = field(args, "nonce") if "nonce" in args else None
+        rows = run(
             """SELECT id,recipient,nonce,sent,ack,taker FROM mail LEFT JOIN takes ON takes.mail=mail.id AND seen>?
-               WHERE sender=? ORDER BY id DESC LIMIT 50""", (now-TAKE_SECONDS, me))]}
+               WHERE sender=? AND (? IS NULL OR id=?) AND (? IS NULL OR nonce=? OR nonce GLOB ?)
+               ORDER BY id DESC LIMIT 50""", (now-TAKE_SECONDS, me, mid, mid, nonce, nonce, f"group:{nonce}:*"))
+        return {"messages": [dict(r, replies=[x[0] for x in run(
+            "SELECT reply FROM replies WHERE original=?", (r["id"],))]) for r in rows]}
     raise ValueError("Unknown operation")
 
 
